@@ -5,6 +5,9 @@ namespace KalimeroMK\EmailCheck;
 use KalimeroMK\EmailCheck\Interfaces\DnsCheckerInterface;
 use KalimeroMK\EmailCheck\Detectors\DisposableEmailDetector;
 use KalimeroMK\EmailCheck\Validators\DNSValidator;
+use KalimeroMK\EmailCheck\Validators\DnsCheckerApiValidator;
+use KalimeroMK\EmailCheck\Validators\HunterApiValidator;
+use KalimeroMK\EmailCheck\Validators\ProofyApiValidator;
 use KalimeroMK\EmailCheck\Validators\SMTPValidator;
 use KalimeroMK\EmailCheck\Validators\PatternValidator;
 use KalimeroMK\EmailCheck\Detectors\DomainSuggestion;
@@ -20,6 +23,12 @@ class EmailValidator
 
     private readonly SMTPValidator $smtpValidator;
 
+    private readonly DnsCheckerApiValidator $dnsCheckerApiValidator;
+
+    private readonly ProofyApiValidator $proofyApiValidator;
+
+    private readonly HunterApiValidator $hunterApiValidator;
+
     private readonly PatternValidator $patternValidator;
 
     /** @var array<string, mixed> */
@@ -27,8 +36,13 @@ class EmailValidator
 
 
     /** @param array<string, mixed> $config */
-    public function __construct(array $config = [], ?DnsCheckerInterface $dnsValidator = null)
-    {
+    public function __construct(
+        array $config = [],
+        ?DnsCheckerInterface $dnsValidator = null,
+        ?DnsCheckerApiValidator $dnsCheckerApiValidator = null,
+        ?ProofyApiValidator $proofyApiValidator = null,
+        ?HunterApiValidator $hunterApiValidator = null,
+    ) {
         // Load configuration from .env file if available
         $envConfig = [];
         try {
@@ -50,6 +64,16 @@ class EmailValidator
             'check_disposable' => false,
             'disposable_strict' => true,
             'check_smtp' => false,
+            'experimental' => false,
+            'experimental_providers' => ['dnschecker'],
+            'check_dnschecker' => false,
+            'dnschecker_timeout' => 15,
+            'dnschecker_concurrency' => 25,
+            'check_proofy' => false,
+            'proofy_timeout' => 25,
+            'check_hunter' => false,
+            'hunter_api_key' => null,
+            'hunter_timeout' => 15,
             'enable_pattern_filtering' => true,
             'pattern_strict_mode' => false,
             'smtp_timeout' => 10,
@@ -59,6 +83,19 @@ class EmailValidator
             'smtp_from_email' => 'test@example.com',
             'smtp_from_name' => 'Email Validator',
         ], $envConfig, $config);
+
+        if (!empty($this->config['experimental']) && is_array($this->config['experimental_providers'])) {
+            foreach ($this->config['experimental_providers'] as $expProvider) {
+                $p = strtolower(trim((string) $expProvider));
+                if ($p === 'dnschecker') {
+                    $this->config['check_dnschecker'] = true;
+                } elseif ($p === 'proofy') {
+                    $this->config['check_proofy'] = true;
+                } elseif ($p === 'hunter') {
+                    $this->config['check_hunter'] = true;
+                }
+            }
+        }
 
         $this->dnsValidator = $dnsValidator ?? new DNSValidator($this->config);
         $this->disposableDetector = new DisposableEmailDetector();
@@ -74,6 +111,17 @@ class EmailValidator
             'from_name' => $this->config['smtp_from_name'],
         ];
         $this->smtpValidator = new SMTPValidator($smtpConfig);
+        $this->dnsCheckerApiValidator = $dnsCheckerApiValidator ?? new DnsCheckerApiValidator([
+            'timeout' => $this->config['dnschecker_timeout'],
+            'concurrency' => $this->config['dnschecker_concurrency'],
+        ]);
+        $this->proofyApiValidator = $proofyApiValidator ?? new ProofyApiValidator([
+            'timeout' => $this->config['proofy_timeout'],
+        ]);
+        $this->hunterApiValidator = $hunterApiValidator ?? new HunterApiValidator([
+            'api_key' => $this->config['hunter_api_key'],
+            'timeout' => $this->config['hunter_timeout'],
+        ]);
     }
 
     /**
@@ -135,6 +183,46 @@ class EmailValidator
 
         if (isset($env['SMTP_FROM_NAME'])) {
             $config['smtp_from_name'] = $env['SMTP_FROM_NAME'];
+        }
+
+        if (isset($env['CHECK_DNSCHECKER'])) {
+            $config['check_dnschecker'] = filter_var($env['CHECK_DNSCHECKER'], FILTER_VALIDATE_BOOLEAN);
+        }
+
+        if (isset($env['DNSCHECKER_TIMEOUT'])) {
+            $config['dnschecker_timeout'] = (int)$env['DNSCHECKER_TIMEOUT'];
+        }
+
+        if (isset($env['DNSCHECKER_CONCURRENCY'])) {
+            $config['dnschecker_concurrency'] = (int)$env['DNSCHECKER_CONCURRENCY'];
+        }
+
+        if (isset($env['EXPERIMENTAL'])) {
+            $config['experimental'] = filter_var($env['EXPERIMENTAL'], FILTER_VALIDATE_BOOLEAN);
+        }
+
+        if (isset($env['EXPERIMENTAL_PROVIDERS']) && $env['EXPERIMENTAL_PROVIDERS'] !== '') {
+            $config['experimental_providers'] = array_values(array_filter(array_map('trim', explode(',', $env['EXPERIMENTAL_PROVIDERS']))));
+        }
+
+        if (isset($env['CHECK_PROOFY'])) {
+            $config['check_proofy'] = filter_var($env['CHECK_PROOFY'], FILTER_VALIDATE_BOOLEAN);
+        }
+
+        if (isset($env['PROOFY_TIMEOUT'])) {
+            $config['proofy_timeout'] = (int)$env['PROOFY_TIMEOUT'];
+        }
+
+        if (isset($env['CHECK_HUNTER'])) {
+            $config['check_hunter'] = filter_var($env['CHECK_HUNTER'], FILTER_VALIDATE_BOOLEAN);
+        }
+
+        if (isset($env['HUNTER_API_KEY']) && $env['HUNTER_API_KEY'] !== '') {
+            $config['hunter_api_key'] = $env['HUNTER_API_KEY'];
+        }
+
+        if (isset($env['HUNTER_TIMEOUT'])) {
+            $config['hunter_timeout'] = (int)$env['HUNTER_TIMEOUT'];
         }
 
         // Data source configuration
@@ -317,12 +405,80 @@ class EmailValidator
             }
         }
 
+        // 5.1. Experimental remote verifiers (DNSChecker, Proofy, Hunter)
+        $experimentalFailed = false;
+        if ($this->config['check_dnschecker'] && $domainValid) {
+            try {
+                $dcResult = $this->dnsCheckerApiValidator->validate($email);
+                $result['dnschecker_checks'] = $dcResult;
+
+                if ($result['smtp_valid'] === null) {
+                    $result['smtp_valid'] = $dcResult['smtp_valid'];
+                    $result['smtp_response'] = $dcResult['smtp_response'];
+                    $result['smtp_status_code'] = $dcResult['smtp_status_code'];
+                }
+
+                if (!empty($dcResult['confirmed_dead_mailbox']) || !$dcResult['is_valid']) {
+                    $experimentalFailed = true;
+                    $result['errors'] = array_values(array_unique(array_merge($result['errors'], $dcResult['errors'])));
+                }
+
+                if (!empty($dcResult['warnings'])) {
+                    $result['warnings'] = array_values(array_unique(array_merge($result['warnings'], $dcResult['warnings'])));
+                }
+            } catch (Exception $e) {
+                $result['warnings'][] = 'DNSChecker validation error: ' . $e->getMessage();
+            }
+        }
+
+        if ($this->config['check_proofy'] && $domainValid) {
+            try {
+                $proofyResult = $this->proofyApiValidator->validate($email);
+                $result['proofy_checks'] = $proofyResult;
+
+                if ($result['smtp_valid'] === null) {
+                    $result['smtp_valid'] = $proofyResult['smtp_valid'];
+                    $result['smtp_status_code'] = $proofyResult['smtp_status_code'];
+                }
+
+                if (!empty($proofyResult['confirmed_dead_mailbox']) || !$proofyResult['is_valid']) {
+                    $experimentalFailed = true;
+                    $result['errors'] = array_values(array_unique(array_merge($result['errors'], $proofyResult['errors'])));
+                }
+            } catch (Exception $e) {
+                $result['warnings'][] = 'Proofy validation error: ' . $e->getMessage();
+            }
+        }
+
+        if ($this->config['check_hunter'] && $domainValid) {
+            try {
+                $hunterResult = $this->hunterApiValidator->validate($email);
+                $result['hunter_checks'] = $hunterResult;
+
+                if (!empty($hunterResult['is_disposable'])) {
+                    $result['is_disposable'] = true;
+                }
+
+                if ($result['smtp_valid'] === null && $hunterResult['smtp_valid'] !== null) {
+                    $result['smtp_valid'] = $hunterResult['smtp_valid'];
+                    $result['smtp_status_code'] = $hunterResult['smtp_status_code'];
+                }
+
+                if (!empty($hunterResult['confirmed_dead_mailbox']) || !$hunterResult['is_valid']) {
+                    $experimentalFailed = true;
+                    $result['errors'] = array_values(array_unique(array_merge($result['errors'], $hunterResult['errors'])));
+                }
+            } catch (Exception $e) {
+                $result['warnings'][] = 'Hunter validation error: ' . $e->getMessage();
+            }
+        }
+
         // If SMTP is disabled, smtp_valid remains null and smtp_response remains null
 
         // 6. Final validation result
-        if ($domainValid) {
+        if ($domainValid && !$experimentalFailed) {
             $result['is_valid'] = true;
-        } else {
+        } elseif (!$domainValid) {
             $result['errors'][] = 'Domain has no valid MX or A records';
         }
 
@@ -720,6 +876,30 @@ class EmailValidator
     public function getPatternValidator(): PatternValidator
     {
         return $this->patternValidator;
+    }
+
+    /**
+     * Gets DnsCheckerApiValidator instance
+     */
+    public function getDnsCheckerApiValidator(): DnsCheckerApiValidator
+    {
+        return $this->dnsCheckerApiValidator;
+    }
+
+    /**
+     * Gets ProofyApiValidator instance
+     */
+    public function getProofyApiValidator(): ProofyApiValidator
+    {
+        return $this->proofyApiValidator;
+    }
+
+    /**
+     * Gets HunterApiValidator instance
+     */
+    public function getHunterApiValidator(): HunterApiValidator
+    {
+        return $this->hunterApiValidator;
     }
 
     /**
