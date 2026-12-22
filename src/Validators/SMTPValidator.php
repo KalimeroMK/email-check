@@ -308,6 +308,10 @@ class SMTPValidator
     {
         $response = '';
         while (($data = socket_read($socket, 1024)) !== false) {
+            if ($data === '') {
+                break;
+            }
+
             $response .= $data;
             if (str_ends_with($data, "\r\n")) {
                 break;

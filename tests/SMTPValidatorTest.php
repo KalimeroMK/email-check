@@ -119,6 +119,19 @@ class SMTPValidatorTest extends TestCase
         $this->assertContains('Rate limit exceeded', $results[2]['errors']);
     }
 
+    public function testReadStopsWhenServerClosesConnection(): void
+    {
+        $pair = [];
+        $this->assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_write($pair[1], "421 closing");
+        socket_close($pair[1]);
+
+        $method = new \ReflectionMethod(SMTPValidator::class, 'readSocketResponse');
+
+        $this->assertSame('421 closing', $method->invoke($this->validator, $pair[0]));
+        socket_close($pair[0]);
+    }
+
     public function testGetConfig(): void
     {
         $timeout = $this->validator->getConfig('timeout');
