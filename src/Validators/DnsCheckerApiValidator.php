@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace KalimeroMK\EmailCheck\Validators;
 
 use Exception;
@@ -17,6 +19,12 @@ class DnsCheckerApiValidator
 
     private ?string $cookieFile = null;
 
+    private int $blockedUntil = 0;
+
+    private int $blockedHttpCode = 0;
+
+    private int $retryAfter = 0;
+
     /**
      * @param array<string, mixed> $config
      */
@@ -30,7 +38,8 @@ class DnsCheckerApiValidator
             'referer' => 'https://dnschecker.org/email-verifier',
             'user_agent' => 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
             'timeout' => 15,
-            'concurrency' => 25,
+            'concurrency' => 3,
+            'block_cooldown' => 900,
             'jwt_refresh_buffer' => 45,
         ], $config);
 
@@ -56,26 +65,30 @@ class DnsCheckerApiValidator
         $baseResult = $this->createBaseResult($email);
 
         if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $baseResult['is_valid'] = false;
+            $baseResult['smtp_valid'] = false;
             $baseResult['errors'][] = 'Invalid email format';
             $baseResult['smtp_status_code'] = 'invalid_format';
             $baseResult['sub_status'] = 'invalid_syntax';
             return $baseResult;
         }
 
+        if ($this->isBlocked()) {
+            return $this->createBlockedResult($email);
+        }
+
         try {
             $this->ensureValidSession();
             $raw = $this->requestVerify($email);
 
-            if ($raw['http_code'] === 401 || $raw['http_code'] === 403 || empty($raw['data']['result'])) {
+            if ($raw['http_code'] === 401 || empty($raw['data']['result'])) {
                 $this->ensureValidSession(true);
                 $raw = $this->requestVerify($email);
             }
 
             return $this->parseApiResponse($email, $raw['data']);
         } catch (Exception $e) {
-            $baseResult['errors'][] = 'DNSChecker API error: ' . $e->getMessage();
-            $baseResult['smtp_status_code'] = 'connection_failure';
-            return $baseResult;
+            return $this->createFailureResult($email, $e);
         }
     }
 
@@ -96,14 +109,20 @@ class DnsCheckerApiValidator
         $chunks = array_chunk($emails, $concurrency, true);
 
         foreach ($chunks as $chunk) {
-            try {
-                $this->ensureValidSession();
-            } catch (Exception $e) {
+            if (!$this->isBlocked()) {
+                try {
+                    $this->ensureValidSession();
+                } catch (Exception $e) {
+                    foreach ($chunk as $idx => $email) {
+                        $results[$idx] = $this->createFailureResult(trim($email), $e);
+                    }
+                    continue;
+                }
+            }
+
+            if ($this->isBlocked()) {
                 foreach ($chunk as $idx => $email) {
-                    $res = $this->createBaseResult($email);
-                    $res['errors'][] = 'DNSChecker session error: ' . $e->getMessage();
-                    $res['smtp_status_code'] = 'connection_failure';
-                    $results[$idx] = $res;
+                    $results[$idx] = $this->createBlockedResult(trim($email));
                 }
                 continue;
             }
@@ -115,6 +134,8 @@ class DnsCheckerApiValidator
                 $trimmed = trim($email);
                 if ($trimmed === '' || !filter_var($trimmed, FILTER_VALIDATE_EMAIL)) {
                     $res = $this->createBaseResult($trimmed);
+                    $res['is_valid'] = false;
+                    $res['smtp_valid'] = false;
                     $res['errors'][] = 'Invalid email format';
                     $res['smtp_status_code'] = 'invalid_format';
                     $res['sub_status'] = 'invalid_syntax';
@@ -135,6 +156,7 @@ class DnsCheckerApiValidator
                 }
             } while ($active && $status === CURLM_OK);
 
+            $retry = [];
             foreach ($handles as $idx => $info) {
                 $ch = $info['ch'];
                 $email = $info['email'];
@@ -142,20 +164,35 @@ class DnsCheckerApiValidator
                 $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
                 curl_multi_remove_handle($mh, $ch);
 
+                if ($httpCode === 403 || $httpCode === 429) {
+                    $this->markBlocked($httpCode);
+                    $results[$idx] = $this->createBlockedResult($email);
+                    continue;
+                }
+
                 $decoded = is_string($body) ? json_decode($body, true) : null;
-                if (($httpCode === 401 || $httpCode === 403 || !is_array($decoded) || empty($decoded['result']))) {
-                    // Fallback single retry with forced token refresh
-                    try {
-                        $this->ensureValidSession(true);
-                        $retry = $this->requestVerify($email);
-                        $results[$idx] = $this->parseApiResponse($email, $retry['data']);
-                    } catch (Exception $e) {
-                        $res = $this->createBaseResult($email);
-                        $res['errors'][] = 'DNSChecker API error: ' . $e->getMessage();
-                        $results[$idx] = $res;
-                    }
-                } else {
-                    $results[$idx] = $this->parseApiResponse($email, $decoded);
+                if ($httpCode === 401 || !is_array($decoded) || empty($decoded['result'])) {
+                    $retry[$idx] = $email;
+                    continue;
+                }
+
+                $results[$idx] = $this->parseApiResponse($email, $decoded);
+            }
+
+            // Retry once, with a single session refresh for the whole chunk
+            $refreshed = false;
+            foreach ($retry as $idx => $email) {
+                if ($this->isBlocked()) {
+                    $results[$idx] = $this->createBlockedResult($email);
+                    continue;
+                }
+
+                try {
+                    $this->ensureValidSession(!$refreshed);
+                    $refreshed = true;
+                    $results[$idx] = $this->parseApiResponse($email, $this->requestVerify($email)['data']);
+                } catch (Exception $e) {
+                    $results[$idx] = $this->createFailureResult($email, $e);
                 }
             }
 
@@ -164,6 +201,75 @@ class DnsCheckerApiValidator
 
         ksort($results);
         return array_values($results);
+    }
+
+    /**
+     * True while DNSChecker is refusing requests; no request is sent until the cooldown ends.
+     */
+    public function isBlocked(): bool
+    {
+        return time() < $this->blockedUntil;
+    }
+
+    /**
+     * Starts the cooldown after HTTP 403/429, using Retry-After when it is longer than block_cooldown.
+     */
+    private function markBlocked(int $httpCode): void
+    {
+        $cooldown = max((int) $this->config['block_cooldown'], $this->retryAfter);
+        $this->blockedUntil = max($this->blockedUntil, time() + $cooldown);
+        $this->blockedHttpCode = $httpCode;
+    }
+
+    private function assertNotBlocked(int $httpCode): void
+    {
+        if ($httpCode === 403 || $httpCode === 429) {
+            $this->markBlocked($httpCode);
+            throw new Exception('DNSChecker refused the request (HTTP ' . $httpCode . ')');
+        }
+    }
+
+    /**
+     * Header callback that records Retry-After (seconds or HTTP date).
+     */
+    private function captureRetryAfter(\CurlHandle $ch, string $header): int
+    {
+        if (stripos($header, 'Retry-After:') === 0) {
+            $value = trim(substr($header, strlen('Retry-After:')));
+            $seconds = ctype_digit($value) ? (int) $value : (int) strtotime($value) - time();
+            $this->retryAfter = max(0, $seconds);
+        }
+
+        return strlen($header);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function createBlockedResult(string $email): array
+    {
+        $result = $this->createBaseResult($email);
+        $result['errors'][] = 'DNSChecker refused the request (HTTP ' . $this->blockedHttpCode . '); paused until '
+            . date('Y-m-d H:i:s', $this->blockedUntil);
+        $result['smtp_status_code'] = 'provider_blocked';
+
+        return $result;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function createFailureResult(string $email, Exception $e): array
+    {
+        if ($this->isBlocked()) {
+            return $this->createBlockedResult($email);
+        }
+
+        $result = $this->createBaseResult($email);
+        $result['errors'][] = 'DNSChecker API error: ' . $e->getMessage();
+        $result['smtp_status_code'] = 'connection_failure';
+
+        return $result;
     }
 
     /**
@@ -195,6 +301,7 @@ class DnsCheckerApiValidator
 
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADERFUNCTION => $this->captureRetryAfter(...),
             CURLOPT_USERAGENT => (string) $this->config['user_agent'],
             CURLOPT_COOKIEJAR => $this->cookieFile,
             CURLOPT_COOKIEFILE => $this->cookieFile,
@@ -208,6 +315,8 @@ class DnsCheckerApiValidator
 
         $response = curl_exec($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+        $this->assertNotBlocked($httpCode);
 
         if ($response === false || $httpCode !== 200) {
             throw new Exception('Failed to fetch CSRF token (HTTP ' . $httpCode . ')');
@@ -239,6 +348,7 @@ class DnsCheckerApiValidator
 
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADERFUNCTION => $this->captureRetryAfter(...),
             CURLOPT_POST => true,
             CURLOPT_POSTFIELDS => 'method=V1',
             CURLOPT_USERAGENT => (string) $this->config['user_agent'],
@@ -257,6 +367,8 @@ class DnsCheckerApiValidator
 
         $response = curl_exec($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+        $this->assertNotBlocked($httpCode);
 
         if ($response === false || $httpCode !== 200) {
             throw new Exception('Failed to fetch Ref-JWT token (HTTP ' . $httpCode . ')');
@@ -288,6 +400,8 @@ class DnsCheckerApiValidator
             throw new Exception('cURL request failed: ' . curl_error($ch));
         }
 
+        $this->assertNotBlocked($httpCode);
+
         $data = json_decode((string) $response, true);
         return [
             'http_code' => $httpCode,
@@ -308,6 +422,7 @@ class DnsCheckerApiValidator
 
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADERFUNCTION => $this->captureRetryAfter(...),
             CURLOPT_USERAGENT => (string) $this->config['user_agent'],
             CURLOPT_COOKIEJAR => $this->cookieFile,
             CURLOPT_COOKIEFILE => $this->cookieFile,
@@ -533,8 +648,9 @@ class DnsCheckerApiValidator
     {
         return [
             'email' => $email,
-            'is_valid' => false,
-            'smtp_valid' => false,
+            // null means the provider gave no verdict
+            'is_valid' => null,
+            'smtp_valid' => null,
             'smtp_status_code' => 'unknown',
             'status' => 'unknown',
             'smtp_status' => 'unknown',

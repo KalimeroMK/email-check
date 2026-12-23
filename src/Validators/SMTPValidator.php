@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace KalimeroMK\EmailCheck\Validators;
 
 use Exception;
@@ -18,6 +20,13 @@ class SMTPValidator
 
     private readonly int $rateLimitDelay;
 
+    /** @var array<string, string> Mail providers that refused this machine, with their status code */
+    private array $refusedBy = [];
+
+    /** @var array<string, bool> Whether a domain accepts mail for any address */
+    private array $catchAllDomains = [];
+
+    /** @param array<string, mixed> $config */
     public function __construct(array $config = [])
     {
         $this->config = array_merge([
@@ -25,9 +34,12 @@ class SMTPValidator
             'max_connections' => 3,
             'max_checks' => 50,
             'rate_limit_delay' => 3,
+            'port' => 25,
+            'check_catch_all' => true,
             'local_smtp_host' => 'localhost',
             'local_smtp_port' => 1025,
-            'from_email' => 'test@example.com',
+            'helo_host' => null,
+            'from_email' => null,
             'from_name' => 'Email Validator',
         ], $config);
 
@@ -39,6 +51,9 @@ class SMTPValidator
 
     /**
      * Validates email using SMTP connection
+     *
+     * smtp_valid is true when the server confirms the mailbox, false when it says the
+     * mailbox does not exist, and null when it gives no answer about the mailbox.
      *
      * @param string $email Email address to validate
      * @return array<string, mixed> Validation result
@@ -74,20 +89,22 @@ class SMTPValidator
             }
 
             // Try SMTP validation
-            $smtpResult = $this->performSmtpValidation($email, $mxRecords);
+            $smtpResult = $this->performSmtpValidation($email, $domain, $mxRecords);
 
             $result['smtp_valid'] = $smtpResult['valid'];
+            $result['is_valid'] = $smtpResult['valid'];
             $result['smtp_response'] = $smtpResult['response'];
-            $result['smtp_status_code'] = $smtpResult['status_code'] ?? 'unknown';
+            $result['smtp_status_code'] = $smtpResult['status_code'];
 
-            if ($smtpResult['valid']) {
-                $result['is_valid'] = true;
-            } else {
-                $result['errors'][] = $smtpResult['error'] ?? 'SMTP validation failed';
+            if ($smtpResult['error'] !== null) {
+                $key = $smtpResult['valid'] === false ? 'errors' : 'warnings';
+                $result[$key][] = $smtpResult['error'];
             }
 
         } catch (Exception $exception) {
-            $result['errors'][] = 'SMTP validation error: ' . $exception->getMessage();
+            $result['is_valid'] = null;
+            $result['smtp_valid'] = null;
+            $result['warnings'][] = 'SMTP validation error: ' . $exception->getMessage();
             $result['smtp_status_code'] = 'connection_failure';
         }
 
@@ -95,40 +112,26 @@ class SMTPValidator
     }
 
     /**
-     * Performs SMTP validation against MX servers
+     * Asks the MX servers in priority order until one gives an answer
      *
-     * @param string $email Email address to validate
      * @param array<string> $mxRecords MX records for the domain
-     * @return array<string, mixed> SMTP validation result
+     * @return array{valid: bool|null, response: string|null, error: string|null, status_code: string}
      */
-    private function performSmtpValidation(string $email, array $mxRecords): array
+    private function performSmtpValidation(string $email, string $domain, array $mxRecords): array
     {
-        $result = [
-            'valid' => false,
-            'response' => null,
-            'error' => null,
-            'status_code' => 'unknown',
-        ];
+        $result = $this->noAnswer('connection_failure', 'No MX server could be reached');
 
         foreach ($mxRecords as $mxRecord) {
-            try {
-                $smtpResult = $this->connectToSmtpServer($mxRecord, $email);
+            $provider = $this->providerOf($mxRecord);
+            if (isset($this->refusedBy[$provider])) {
+                return $this->noAnswer($this->refusedBy[$provider], $provider . ' already refused this machine');
+            }
 
-                if ($smtpResult['valid']) {
-                    $result['valid'] = true;
-                    $result['response'] = $smtpResult['response'];
-                    $result['status_code'] = $smtpResult['status_code'] ?? 'success';
-                    break;
-                }
+            $result = $this->connectToSmtpServer($mxRecord, $email, $domain);
 
-                $result['response'] = $smtpResult['response'];
-                $result['error'] = $smtpResult['error'];
-                $result['status_code'] = $smtpResult['status_code'] ?? 'server_error';
-
-            } catch (Exception $e) {
-                $result['error'] = 'Connection failed: ' . $e->getMessage();
-                $result['status_code'] = 'connection_failure';
-                continue;
+            // Another MX is worth trying only when this one was unreachable
+            if ($result['status_code'] !== 'connection_failure') {
+                return $result;
             }
         }
 
@@ -138,152 +141,242 @@ class SMTPValidator
     /**
      * Connects to SMTP server and validates email
      *
-     * @param string $mxRecord MX record hostname
-     * @param string $email Email address to validate
-     * @return array<string, mixed> Connection result
+     * @return array{valid: bool|null, response: string|null, error: string|null, status_code: string}
      */
-    private function connectToSmtpServer(string $mxRecord, string $email): array
+    private function connectToSmtpServer(string $mxRecord, string $email, string $domain): array
     {
-        $result = [
-            'valid' => false,
-            'response' => null,
-            'error' => null,
-            'status_code' => 'unknown',
-        ];
-
-        $socket = null;
+        $socket = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
+        if ($socket === false) {
+            return $this->noAnswer('connection_failure', 'Failed to create socket');
+        }
 
         try {
-            // Create socket connection
-            $socket = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
-            if ($socket === false) {
-                throw new Exception('Failed to create socket');
-            }
-
-            // Set socket timeout
             socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, ['sec' => $this->timeout, 'usec' => 0]);
             socket_set_option($socket, SOL_SOCKET, SO_SNDTIMEO, ['sec' => $this->timeout, 'usec' => 0]);
 
-            // Connect to SMTP server
-            $connected = socket_connect($socket, $mxRecord, 25);
-            if (!$connected) {
-                throw new Exception('Failed to connect to SMTP server');
+            if (!@socket_connect($socket, $mxRecord, (int)$this->config['port'])) {
+                return $this->noAnswer('connection_failure', 'Failed to connect to SMTP server ' . $mxRecord);
             }
 
-            // Read initial response
-            $response = $this->readSocketResponse($socket);
-            if (!$this->isPositiveResponse($response)) {
-                throw new Exception('SMTP server rejected connection: ' . $response);
+            $steps = [
+                'Connection' => null,
+                'HELO' => 'HELO ' . $this->heloHost(),
+                'MAIL FROM' => 'MAIL FROM:<' . $this->envelopeSender() . '>',
+            ];
+            foreach ($steps as $step => $command) {
+                $response = $this->exchange($socket, $command);
+                if (!$this->isPositiveResponse($response)) {
+                    return $this->refusedBeforeRecipient($mxRecord, $step, $response);
+                }
             }
 
-            // Send HELO command
-            $this->sendCommand($socket, 'HELO ' . $this->config['local_smtp_host']);
-            $response = $this->readSocketResponse($socket);
-            if (!$this->isPositiveResponse($response)) {
-                throw new Exception('HELO command failed: ' . $response);
+            $response = $this->exchange($socket, 'RCPT TO:<' . $email . '>');
+            $statusCode = $response === '' ? 'connection_failure' : $this->analyzeSmtpResponse($response);
+
+            if ($statusCode === 'success' && $this->isCatchAll($socket, $domain)) {
+                $statusCode = 'catch_all';
+            }
+            if ($statusCode === 'ip_blocked') {
+                $this->refusedBy[$this->providerOf($mxRecord)] = $statusCode;
             }
 
-            // Send MAIL FROM command
-            $this->sendCommand($socket, 'MAIL FROM: <' . $this->config['from_email'] . '>');
-            $response = $this->readSocketResponse($socket);
-            if (!$this->isPositiveResponse($response)) {
-                throw new Exception('MAIL FROM command failed: ' . $response);
-            }
-
-            // Send RCPT TO command
-            $this->sendCommand($socket, 'RCPT TO: <' . $email . '>');
-            $response = $this->readSocketResponse($socket);
-
-            $result['response'] = $response;
-            $result['status_code'] = $this->analyzeSmtpResponse($response);
-
-            if ($this->isPositiveResponse($response)) {
-                $result['valid'] = true;
-            } else {
-                $result['error'] = 'RCPT TO command failed: ' . $response;
-            }
-
-            // Send QUIT command
             $this->sendCommand($socket, 'QUIT');
-            $this->readSocketResponse($socket);
 
-        } catch (Exception $exception) {
-            $result['error'] = $exception->getMessage();
-            $result['status_code'] = 'connection_failure';
+            return [
+                'valid' => match ($statusCode) {
+                    'success' => true,
+                    'mailbox_not_found', 'mailbox_disabled', 'mailbox_full' => false,
+                    default => null,
+                },
+                'response' => $response,
+                'error' => match ($statusCode) {
+                    'success' => null,
+                    'catch_all' => 'The domain accepts mail for any address, so the mailbox is not confirmed',
+                    default => 'RCPT TO command failed: ' . $response,
+                },
+                'status_code' => $statusCode,
+            ];
         } finally {
-            if ($socket !== null && $socket !== false) {
-                socket_close($socket);
-            }
+            socket_close($socket);
         }
-
-        return $result;
     }
 
     /**
-     * Analyzes SMTP response and returns appropriate status code
+     * The server refused the session before the mailbox was mentioned
      *
-     * @param string $response SMTP server response
-     * @return string Status code
+     * @return array{valid: null, response: string|null, error: string, status_code: string}
+     */
+    private function refusedBeforeRecipient(string $mxRecord, string $step, string $response): array
+    {
+        if ($response === '') {
+            return $this->noAnswer('connection_failure', $step . ' got no reply from ' . $mxRecord);
+        }
+
+        $statusCode = $this->isIpBlocked($response) ? 'ip_blocked' : 'server_error';
+        if ($statusCode === 'ip_blocked' || str_starts_with($response, '5')) {
+            // The refusal does not depend on the recipient, so asking again would not help
+            $this->refusedBy[$this->providerOf($mxRecord)] = $statusCode;
+        }
+
+        return $this->noAnswer($statusCode, $step . ' refused: ' . $response, $response);
+    }
+
+    /**
+     * @return array{valid: null, response: string|null, error: string, status_code: string}
+     */
+    private function noAnswer(string $statusCode, string $error, ?string $response = null): array
+    {
+        return ['valid' => null, 'response' => $response, 'error' => $error, 'status_code' => $statusCode];
+    }
+
+    /**
+     * Checks in the open session whether the domain also accepts an address that cannot exist
+     */
+    private function isCatchAll(Socket $socket, string $domain): bool
+    {
+        if (!$this->config['check_catch_all']) {
+            return false;
+        }
+
+        $domain = strtolower($domain);
+        if (!isset($this->catchAllDomains[$domain])) {
+            $response = $this->exchange($socket, 'RCPT TO:<no-such-user-' . bin2hex(random_bytes(6)) . '@' . $domain . '>');
+            $this->catchAllDomains[$domain] = $this->isPositiveResponse($response);
+        }
+
+        return $this->catchAllDomains[$domain];
+    }
+
+    /**
+     * Part of the MX hostname shared by all customers of a mail provider,
+     * e.g. mail.protection.outlook.com
+     */
+    private function providerOf(string $mxRecord): string
+    {
+        $host = strtolower(rtrim($mxRecord, '.'));
+        $parent = substr((string)strstr($host, '.'), 1);
+
+        // Keep the whole host when the parent could be a public suffix such as co.uk
+        return preg_match('/^[^.]{4,}\.|\..+\./', $parent) === 1 ? $parent : $host;
+    }
+
+    /**
+     * Sends a command (null only reads the greeting) and returns the reply
+     */
+    private function exchange(Socket $socket, ?string $command): string
+    {
+        if ($command !== null) {
+            $this->sendCommand($socket, $command);
+        }
+
+        return $this->readSocketResponse($socket);
+    }
+
+    /**
+     * Hostname announced in HELO.
+     *
+     * Mail servers reject "localhost", so use the configured helo_host, then
+     * this machine's own name when it is fully qualified, then the domain of
+     * from_email. "localhost" is only the last resort. helo_host may also be a
+     * public IP address in brackets, e.g. "[203.0.113.5]" (RFC 5321, 4.1.3).
+     */
+    private function heloHost(): string
+    {
+        $candidates = [
+            $this->config['helo_host'] ?? null,
+            $this->config['local_smtp_host'] ?? null,
+            gethostname() ?: null,
+        ];
+
+        $sender = $this->envelopeSender();
+        if ($sender !== '') {
+            $candidates[] = substr((string)strrchr($sender, '@'), 1);
+        }
+
+        foreach ($candidates as $candidate) {
+            if (is_string($candidate) && ($this->isFullyQualifiedHost($candidate) || $this->isAddressLiteral($candidate))) {
+                return $candidate;
+            }
+        }
+
+        return 'localhost';
+    }
+
+    /**
+     * Address used in MAIL FROM, or an empty string for the null sender.
+     *
+     * Without a configured from_email the probe uses the null sender "<>",
+     * which RFC 5321 requires servers to accept. A made-up address on a
+     * domain that cannot receive mail gets the probe rejected instead.
+     */
+    private function envelopeSender(): string
+    {
+        $from = $this->config['from_email'] ?? null;
+        if (!is_string($from) || filter_var($from, FILTER_VALIDATE_EMAIL) === false) {
+            return '';
+        }
+
+        return $from;
+    }
+
+    private function isAddressLiteral(string $host): bool
+    {
+        return preg_match('/^\[([\d.]+)\]$/', $host, $matches) === 1
+            && filter_var($matches[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    }
+
+    private function isFullyQualifiedHost(string $host): bool
+    {
+        return str_contains($host, '.')
+            && !str_ends_with($host, '.local')
+            && !str_ends_with($host, '.localdomain')
+            && filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
+    }
+
+    /**
+     * Maps the reply to RCPT TO to a status code
      */
     private function analyzeSmtpResponse(string $response): string
     {
         $response = trim($response);
 
-        // Extract status code (first 3 digits)
-        if (preg_match('/^(\d{3})/', $response, $matches)) {
-            $statusCode = (int)$matches[1];
-
-            switch ($statusCode) {
-                case 250:
-                    return 'success';
-
-                case 550:
-                    // Check for specific 550 error messages
-                    if (str_contains($response, 'NoSuchUser') ||
-                        str_contains($response, 'does not exist') ||
-                        str_contains($response, 'User unknown') ||
-                        str_contains($response, 'Invalid recipient')) {
-                        return 'mailbox_not_found';
-                    }
-
-                    return 'server_error';
-
-                case 551:
-                case 552:
-                case 553:
-                case 554:
-                    return 'server_error';
-
-                case 421:
-                case 450:
-                case 451:
-                    return 'server_error';
-
-                case 452:
-                case 453:
-                    return 'server_error';
-
-                default:
-                    if ($statusCode >= 200 && $statusCode < 300) {
-                        return 'success';
-                    }
-                    if ($statusCode >= 400 && $statusCode < 500) {
-                        return 'server_error';
-                    }
-                    if ($statusCode >= 500 && $statusCode < 600) {
-                        return 'server_error';
-                    }
-
-                    break;
-            }
+        if (preg_match('/^([245])\d{2}/', $response, $matches) !== 1) {
+            return 'unknown';
+        }
+        if ($matches[1] === '2') {
+            return 'success';
+        }
+        if ($this->isIpBlocked($response)) {
+            return 'ip_blocked';
+        }
+        // 4xx is temporary (greylisting, overload) and says nothing about the mailbox
+        if ($matches[1] === '4') {
+            return 'server_error';
         }
 
-        // Check for catch-all behavior (server accepts any email)
-        if (str_contains($response, '250') || str_contains($response, 'OK')) {
-            return 'catch_all';
-        }
+        return match (1) {
+            preg_match('/\b5\.2\.2\b|mailbox (is )?full|over ?quota|out of storage/i', $response) => 'mailbox_full',
+            preg_match('/\b5\.2\.1\b|(account|mailbox|user)( is| has been)? (disabled|inactive)/i', $response) => 'mailbox_disabled',
+            preg_match(
+                '/\b5\.1\.(1|10)\b|5\.4\.1 recipient address rejected|NoSuchUser|does(n\'t| not) exist'
+                . '|(user|recipient|mailbox|address) (is )?(unknown|not found)|(unknown|invalid) (user|recipient|mailbox)'
+                . '|no such (user|recipient|mailbox|address)|no mailbox here/i',
+                $response
+            ) => 'mailbox_not_found',
+            default => 'server_error',
+        };
+    }
 
-        return 'unknown';
+    /**
+     * True when the reply is about this machine (blocklist, reverse DNS, HELO name), not the mailbox
+     */
+    private function isIpBlocked(string $response): bool
+    {
+        return preg_match(
+            '/spamhaus|spamcop|barracudacentral|\b(rbl|dnsbl|pbl|ptr|rdns)\b|block ?list|black ?list|blocked using'
+            . '|reverse[- ](dns|host)|5\.7\.25\b|(invalid|bad) helo|helo (name|command) rejected|(poor|bad|low) reputation/i',
+            $response
+        ) === 1;
     }
 
     /**
@@ -295,7 +388,7 @@ class SMTPValidator
     private function sendCommand(Socket $socket, string $command): void
     {
         $command .= "\r\n";
-        socket_write($socket, $command, strlen($command));
+        @socket_write($socket, $command, strlen($command));
     }
 
     /**
@@ -307,13 +400,14 @@ class SMTPValidator
     private function readSocketResponse(Socket $socket): string
     {
         $response = '';
-        while (($data = socket_read($socket, 1024)) !== false) {
+        while (($data = @socket_read($socket, 1024)) !== false) {
             if ($data === '') {
                 break;
             }
 
             $response .= $data;
-            if (str_ends_with($data, "\r\n")) {
+            // "250-" lines continue the reply, "250 " ends it
+            if (preg_match('/(^|\n)\d{3}( [^\n]*)?\r?\n$/', $response) === 1) {
                 break;
             }
         }
@@ -339,7 +433,7 @@ class SMTPValidator
      * @param string $domain Domain name
      * @return array<string> MX records
      */
-    private function getMxRecords(string $domain): array
+    protected function getMxRecords(string $domain): array
     {
         $mxRecords = [];
         $mxWeights = [];
@@ -347,10 +441,13 @@ class SMTPValidator
         if (getmxrr($domain, $mxRecords, $mxWeights)) {
             // Sort by priority (weight)
             array_multisort($mxWeights, SORT_ASC, $mxRecords);
-            return $mxRecords;
+
+            // An empty host is a null MX: the domain accepts no mail (RFC 7505)
+            return array_values(array_filter($mxRecords, static fn (string $host): bool => trim($host, " .") !== ''));
         }
 
-        return [];
+        // Without MX records, mail goes to the domain's own address (RFC 5321, 5.1)
+        return gethostbyname($domain) !== $domain ? [$domain] : [];
     }
 
     /**
@@ -382,8 +479,9 @@ class SMTPValidator
             if ($checkCount >= $this->maxChecks) {
                 $results[] = [
                     'email' => $email,
-                    'is_valid' => false,
-                    'smtp_valid' => false,
+                    'is_valid' => null,
+                    'smtp_valid' => null,
+                    'smtp_status_code' => 'not_checked',
                     'errors' => ['Rate limit exceeded'],
                     'warnings' => [],
                     'smtp_response' => null,

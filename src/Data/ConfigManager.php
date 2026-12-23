@@ -42,40 +42,7 @@ class ConfigManager
             return;
         }
 
-        $envFile = __DIR__ . "/../.env";
-        if (!file_exists($envFile)) {
-            self::$env = [];
-            return;
-        }
-
-        $lines = file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-        self::$env = [];
-
-        if ($lines === false) {
-            return;
-        }
-
-        foreach ($lines as $line) {
-            // Ignore comments
-            if (str_starts_with(trim($line), '#')) {
-                continue;
-            }
-
-            // Parse key=value pairs
-            if (str_contains($line, '=')) {
-                [$key, $value] = explode('=', $line, 2);
-                $key = trim($key);
-                $value = trim($value);
-
-                // Remove quotes if they exist
-                if ((str_starts_with($value, '"') && str_ends_with($value, '"')) ||
-                    (str_starts_with($value, "'") && str_ends_with($value, "'"))) {
-                    $value = substr($value, 1, -1);
-                }
-
-                self::$env[$key] = $value;
-            }
-        }
+        self::$env = EnvFile::load(__DIR__ . "/../.env");
     }
 
     /**

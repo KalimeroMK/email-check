@@ -132,6 +132,39 @@ class SMTPValidatorTest extends TestCase
         socket_close($pair[0]);
     }
 
+    public function testHeloHostPrefersConfiguredName(): void
+    {
+        $validator = new SMTPValidator(['helo_host' => 'mail.example.org', 'from_email' => 'verify@example.net']);
+
+        $this->assertSame('mail.example.org', $this->callPrivate($validator, 'heloHost'));
+    }
+
+    public function testHeloHostNeverUsesAnUnqualifiedConfiguredName(): void
+    {
+        $validator = new SMTPValidator(['helo_host' => 'localhost']);
+
+        $this->assertNotSame('', $this->callPrivate($validator, 'heloHost'));
+        $this->assertSame(
+            $this->callPrivate(new SMTPValidator(), 'heloHost'),
+            $this->callPrivate($validator, 'heloHost')
+        );
+    }
+
+    public function testEnvelopeSenderDefaultsToNullSender(): void
+    {
+        $this->assertSame('', $this->callPrivate(new SMTPValidator(), 'envelopeSender'));
+        $this->assertSame('', $this->callPrivate(new SMTPValidator(['from_email' => "a@b.com>\r\nRSET"]), 'envelopeSender'));
+        $this->assertSame(
+            'verify@example.net',
+            $this->callPrivate(new SMTPValidator(['from_email' => 'verify@example.net']), 'envelopeSender')
+        );
+    }
+
+    private function callPrivate(SMTPValidator $validator, string $method): mixed
+    {
+        return (new \ReflectionMethod(SMTPValidator::class, $method))->invoke($validator);
+    }
+
     public function testGetConfig(): void
     {
         $timeout = $this->validator->getConfig('timeout');

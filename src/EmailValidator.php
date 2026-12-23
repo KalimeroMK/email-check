@@ -3,12 +3,14 @@
 namespace KalimeroMK\EmailCheck;
 
 use KalimeroMK\EmailCheck\Interfaces\DnsCheckerInterface;
+use KalimeroMK\EmailCheck\Data\EnvFile;
 use KalimeroMK\EmailCheck\Detectors\DisposableEmailDetector;
 use KalimeroMK\EmailCheck\Validators\DNSValidator;
 use KalimeroMK\EmailCheck\Validators\DnsCheckerApiValidator;
 use KalimeroMK\EmailCheck\Validators\HunterApiValidator;
 use KalimeroMK\EmailCheck\Validators\ProofyApiValidator;
 use KalimeroMK\EmailCheck\Validators\SMTPValidator;
+use KalimeroMK\EmailCheck\Validators\UseBouncerApiValidator;
 use KalimeroMK\EmailCheck\Validators\PatternValidator;
 use KalimeroMK\EmailCheck\Detectors\DomainSuggestion;
 use KalimeroMK\EmailCheck\Data\ConfigManager;
@@ -29,6 +31,8 @@ class EmailValidator
 
     private readonly HunterApiValidator $hunterApiValidator;
 
+    private readonly UseBouncerApiValidator $useBouncerApiValidator;
+
     private readonly PatternValidator $patternValidator;
 
     /** @var array<string, mixed> */
@@ -42,6 +46,7 @@ class EmailValidator
         ?DnsCheckerApiValidator $dnsCheckerApiValidator = null,
         ?ProofyApiValidator $proofyApiValidator = null,
         ?HunterApiValidator $hunterApiValidator = null,
+        ?UseBouncerApiValidator $useBouncerApiValidator = null,
     ) {
         // Load configuration from .env file if available
         $envConfig = [];
@@ -68,19 +73,24 @@ class EmailValidator
             'experimental_providers' => ['dnschecker'],
             'check_dnschecker' => false,
             'dnschecker_timeout' => 15,
-            'dnschecker_concurrency' => 25,
+            'dnschecker_concurrency' => 3,
             'check_proofy' => false,
             'proofy_timeout' => 25,
             'check_hunter' => false,
             'hunter_api_key' => null,
             'hunter_timeout' => 15,
+            'check_usebouncer' => false,
+            'usebouncer_api_key' => null,
+            'usebouncer_timeout' => 10,
             'enable_pattern_filtering' => true,
             'pattern_strict_mode' => false,
             'smtp_timeout' => 10,
             'smtp_max_connections' => 3,
             'smtp_max_checks' => 50,
             'smtp_rate_limit_delay' => 3,
-            'smtp_from_email' => 'test@example.com',
+            'smtp_helo_host' => null,
+            'smtp_check_catch_all' => true,
+            'smtp_from_email' => null,
             'smtp_from_name' => 'Email Validator',
         ], $envConfig, $config);
 
@@ -107,6 +117,8 @@ class EmailValidator
             'max_connections' => $this->config['smtp_max_connections'],
             'max_checks' => $this->config['smtp_max_checks'],
             'rate_limit_delay' => $this->config['smtp_rate_limit_delay'],
+            'helo_host' => $this->config['smtp_helo_host'],
+            'check_catch_all' => $this->config['smtp_check_catch_all'],
             'from_email' => $this->config['smtp_from_email'],
             'from_name' => $this->config['smtp_from_name'],
         ];
@@ -122,6 +134,10 @@ class EmailValidator
             'api_key' => $this->config['hunter_api_key'],
             'timeout' => $this->config['hunter_timeout'],
         ]);
+        $this->useBouncerApiValidator = $useBouncerApiValidator ?? new UseBouncerApiValidator([
+            'api_key' => $this->config['usebouncer_api_key'],
+            'timeout' => $this->config['usebouncer_timeout'],
+        ]);
     }
 
     /**
@@ -131,38 +147,9 @@ class EmailValidator
      */
     private function loadEnvConfig(): array
     {
-        $envFile = __DIR__ . '/../.env';
-        if (!file_exists($envFile)) {
+        $env = EnvFile::load(__DIR__ . '/../.env');
+        if ($env === []) {
             return [];
-        }
-
-        $lines = file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-        $env = [];
-
-        if ($lines === false) {
-            return [];
-        }
-
-        foreach ($lines as $line) {
-            // Ignore comments
-            if (str_starts_with(trim($line), '#')) {
-                continue;
-            }
-
-            // Parse key=value pairs
-            if (str_contains($line, '=')) {
-                [$key, $value] = explode('=', $line, 2);
-                $key = trim($key);
-                $value = trim($value);
-
-                // Remove quotes if they exist
-                if ((str_starts_with($value, '"') && str_ends_with($value, '"')) ||
-                    (str_starts_with($value, "'") && str_ends_with($value, "'"))) {
-                    $value = substr($value, 1, -1);
-                }
-
-                $env[$key] = $value;
-            }
         }
 
         // Convert .env values to config array
@@ -175,6 +162,10 @@ class EmailValidator
 
         if (isset($env['SMTP_TIMEOUT'])) {
             $config['smtp_timeout'] = (int)$env['SMTP_TIMEOUT'];
+        }
+
+        if (isset($env['SMTP_HELO_HOST'])) {
+            $config['smtp_helo_host'] = $env['SMTP_HELO_HOST'];
         }
 
         if (isset($env['SMTP_FROM_EMAIL'])) {
@@ -223,6 +214,18 @@ class EmailValidator
 
         if (isset($env['HUNTER_TIMEOUT'])) {
             $config['hunter_timeout'] = (int)$env['HUNTER_TIMEOUT'];
+        }
+
+        if (isset($env['CHECK_USEBOUNCER'])) {
+            $config['check_usebouncer'] = filter_var($env['CHECK_USEBOUNCER'], FILTER_VALIDATE_BOOLEAN);
+        }
+
+        if (isset($env['USEBOUNCER_API_KEY']) && $env['USEBOUNCER_API_KEY'] !== '') {
+            $config['usebouncer_api_key'] = $env['USEBOUNCER_API_KEY'];
+        }
+
+        if (isset($env['USEBOUNCER_TIMEOUT'])) {
+            $config['usebouncer_timeout'] = (int)$env['USEBOUNCER_TIMEOUT'];
         }
 
         // Data source configuration
@@ -394,11 +397,12 @@ class EmailValidator
                 $result['smtp_response'] = $smtpResult['smtp_response'];
                 $result['smtp_status_code'] = $smtpResult['smtp_status_code'];
 
-                if (!$smtpResult['smtp_valid']) {
-                    $result['warnings'][] = 'SMTP validation failed: ' . ($smtpResult['error'] ?? 'Unknown error');
+                if ($smtpResult['smtp_valid'] !== true) {
+                    $reasons = array_merge($smtpResult['errors'], $smtpResult['warnings']);
+                    $result['warnings'][] = 'SMTP validation: ' . ($reasons[0] ?? $smtpResult['smtp_status_code']);
                 }
             } catch (Exception $e) {
-                $result['smtp_valid'] = false;  // Set to false on error
+                $result['smtp_valid'] = null;
                 $result['smtp_response'] = 'Error: ' . $e->getMessage();
                 $result['smtp_status_code'] = 'connection_failure';
                 $result['warnings'][] = 'SMTP validation error: ' . $e->getMessage();
@@ -406,7 +410,7 @@ class EmailValidator
         }
 
         // 5.1. Experimental remote verifiers (DNSChecker, Proofy, Hunter)
-        $experimentalFailed = false;
+        $providerFailed = false;
         if ($this->config['check_dnschecker'] && $domainValid) {
             try {
                 $dcResult = $this->dnsCheckerApiValidator->validate($email);
@@ -418,9 +422,12 @@ class EmailValidator
                     $result['smtp_status_code'] = $dcResult['smtp_status_code'];
                 }
 
-                if (!empty($dcResult['confirmed_dead_mailbox']) || !$dcResult['is_valid']) {
-                    $experimentalFailed = true;
+                if (!empty($dcResult['confirmed_dead_mailbox']) || $dcResult['is_valid'] === false) {
+                    $providerFailed = true;
                     $result['errors'] = array_values(array_unique(array_merge($result['errors'], $dcResult['errors'])));
+                } elseif ($dcResult['is_valid'] === null) {
+                    // No verdict from the provider says nothing about the mailbox
+                    $result['warnings'] = array_values(array_unique(array_merge($result['warnings'], $dcResult['errors'])));
                 }
 
                 if (!empty($dcResult['warnings'])) {
@@ -441,9 +448,12 @@ class EmailValidator
                     $result['smtp_status_code'] = $proofyResult['smtp_status_code'];
                 }
 
-                if (!empty($proofyResult['confirmed_dead_mailbox']) || !$proofyResult['is_valid']) {
-                    $experimentalFailed = true;
+                if (!empty($proofyResult['confirmed_dead_mailbox']) || $proofyResult['is_valid'] === false) {
+                    $providerFailed = true;
                     $result['errors'] = array_values(array_unique(array_merge($result['errors'], $proofyResult['errors'])));
+                } elseif ($proofyResult['is_valid'] === null) {
+                    // No verdict from the provider says nothing about the mailbox
+                    $result['warnings'] = array_values(array_unique(array_merge($result['warnings'], $proofyResult['errors'])));
                 }
             } catch (Exception $e) {
                 $result['warnings'][] = 'Proofy validation error: ' . $e->getMessage();
@@ -464,19 +474,55 @@ class EmailValidator
                     $result['smtp_status_code'] = $hunterResult['smtp_status_code'];
                 }
 
-                if (!empty($hunterResult['confirmed_dead_mailbox']) || !$hunterResult['is_valid']) {
-                    $experimentalFailed = true;
+                if (!empty($hunterResult['confirmed_dead_mailbox']) || $hunterResult['is_valid'] === false) {
+                    $providerFailed = true;
                     $result['errors'] = array_values(array_unique(array_merge($result['errors'], $hunterResult['errors'])));
+                } elseif ($hunterResult['is_valid'] === null) {
+                    // No verdict from the provider says nothing about the mailbox
+                    $result['warnings'] = array_values(array_unique(array_merge($result['warnings'], $hunterResult['errors'])));
                 }
             } catch (Exception $e) {
                 $result['warnings'][] = 'Hunter validation error: ' . $e->getMessage();
             }
         }
 
+        // 5.2. UseBouncer mailbox verification (official API, needs an API key)
+        if ($this->config['check_usebouncer'] && $domainValid) {
+            $bouncerResult = $this->useBouncerApiValidator->validate($email);
+            $result['usebouncer_checks'] = $bouncerResult;
+
+            // A UseBouncer verdict replaces the local SMTP probe, which fails when this machine's IP is blocked
+            if ($bouncerResult['smtp_valid'] !== null || $result['smtp_valid'] === null) {
+                $result['smtp_valid'] = $bouncerResult['smtp_valid'];
+                $result['smtp_status_code'] = $bouncerResult['smtp_status_code'];
+            }
+
+            if ($bouncerResult['is_disposable']) {
+                $result['is_disposable'] = true;
+            }
+
+            if ($bouncerResult['is_valid'] === false) {
+                $providerFailed = true;
+                $result['errors'] = array_values(array_unique(array_merge($result['errors'], $bouncerResult['errors'])));
+            } elseif ($bouncerResult['is_valid'] === null) {
+                $result['warnings'] = array_merge($result['warnings'], $bouncerResult['errors']);
+            }
+
+            $result['warnings'] = array_merge($result['warnings'], $bouncerResult['warnings']);
+        }
+
         // If SMTP is disabled, smtp_valid remains null and smtp_response remains null
 
+        // The mail server itself said that the mailbox does not exist
+        if ($result['smtp_valid'] === false && $result['smtp_status_code'] !== 'no_mx_records') {
+            $providerFailed = true;
+            if ($result['errors'] === []) {
+                $result['errors'][] = 'Mailbox rejected by the mail server (' . $result['smtp_status_code'] . ')';
+            }
+        }
+
         // 6. Final validation result
-        if ($domainValid && !$experimentalFailed) {
+        if ($domainValid && !$providerFailed) {
             $result['is_valid'] = true;
         } elseif (!$domainValid) {
             $result['errors'][] = 'Domain has no valid MX or A records';
@@ -646,7 +692,7 @@ class EmailValidator
             'pattern_valid' => true,
             'pattern_status' => 'passed',
             'matched_pattern' => null,
-            'smtp_valid' => null,  // Will be set to false if SMTP is enabled, null if disabled
+            'smtp_valid' => null,  // null until a mail server confirms or rejects the mailbox
             'errors' => [],
             'warnings' => [],
             'dns_checks' => [],
@@ -900,6 +946,14 @@ class EmailValidator
     public function getHunterApiValidator(): HunterApiValidator
     {
         return $this->hunterApiValidator;
+    }
+
+    /**
+     * Gets UseBouncerApiValidator instance
+     */
+    public function getUseBouncerApiValidator(): UseBouncerApiValidator
+    {
+        return $this->useBouncerApiValidator;
     }
 
     /**

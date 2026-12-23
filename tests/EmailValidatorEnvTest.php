@@ -98,7 +98,8 @@ class EmailValidatorEnvTest extends TestCase
 
         $this->assertFalse($config['check_smtp'], 'SMTP should be disabled by default when no .env file');
         $this->assertEquals(10, $config['smtp_timeout'], 'SMTP timeout should use default value');
-        $this->assertEquals('test@example.com', $config['smtp_from_email'], 'SMTP from email should use default value');
+        $this->assertNull($config['smtp_from_email'], 'SMTP from email should default to the null sender');
+        $this->assertNull($config['smtp_helo_host'], 'SMTP HELO host should be resolved at runtime by default');
     }
 
     #[Group('smtp')]

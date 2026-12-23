@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace KalimeroMK\EmailCheck\Validators;
 
 use Exception;
@@ -37,6 +39,8 @@ class HunterApiValidator
         $baseResult = $this->createBaseResult($email);
 
         if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $baseResult['is_valid'] = false;
+            $baseResult['smtp_valid'] = false;
             $baseResult['errors'][] = 'Invalid email format';
             $baseResult['smtp_status_code'] = 'invalid_format';
             return $baseResult;
@@ -239,7 +243,8 @@ class HunterApiValidator
     {
         return [
             'email' => $email,
-            'is_valid' => false,
+            // null means the provider gave no verdict
+            'is_valid' => null,
             'smtp_valid' => null,
             'smtp_status_code' => 'unknown',
             'status' => 'unknown',

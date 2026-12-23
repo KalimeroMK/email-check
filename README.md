@@ -21,6 +21,8 @@ A lightweight PHP library for advanced email address validation. It performs mul
   - [DNS Cache Configuration](#dns-cache-configuration)
   - [Mass Email Validation](#mass-email-validation)
   - [Domain Suggestions](#domain-suggestions)
+  - [SMTP Mailbox Check](#smtp-mailbox-check)
+  - [Mailbox Verification with UseBouncer](#mailbox-verification-with-usebouncer)
 - [Configuration](#configuration)
 - [Testing](#testing)
 - [API Reference](#api-reference)
@@ -36,6 +38,7 @@ A lightweight PHP library for advanced email address validation. It performs mul
 - 💡 **Typo Correction Suggestions:** Offers "Did you mean?" suggestions for common typos in domain names
 - 🚫 **Disposable Email Detection:** Blocks known disposable/temporary email services with auto-updating lists from multiple sources
 - 📧 **SMTP Validation:** Optional real-time SMTP validation to verify mailbox existence (disabled by default)
+- 📮 **UseBouncer Integration:** Optional mailbox verification through the official UseBouncer API (disabled by default, needs an API key)
 - 🔧 **Configurable:** Customizable DNS servers, timeouts, and validation options
 - 📦 **Batch Processing:** Validate multiple emails at once
 - 🧪 **Comprehensive Testing:** 150+ tests with 500+ assertions covering all functionality
@@ -97,13 +100,13 @@ The `validate()` method returns an associative array with the following keys:
 | Key                | Type         | Description                                                                               |
 | :----------------- | :----------- | :---------------------------------------------------------------------------------------- |
 | `email`            | string       | The submitted email address.                                                              |
-| `is_valid`         | bool         | `true` if the email passes all key validations (format and domain).                       |
+| `is_valid`         | bool         | `true` if the format and domain checks pass and no enabled mailbox check rejects the address. |
 | `domain_valid`     | bool         | `true` if the domain has valid MX or A DNS records.                                       |
 | `is_disposable`    | bool         | `true` if the email is from a known disposable service.                                   |
 | `pattern_valid`    | bool         | `true` if email passes pattern filtering (fast rejection).                                |
 | `pattern_status`   | string       | Pattern validation status: `passed`, `rejected`, or `warning`.                            |
 | `matched_pattern`  | string\|null | Regex pattern that matched (if rejected), `null` if passed.                               |
-| `smtp_valid`       | bool\|null   | `true` if SMTP validation confirms mailbox exists, `false` if failed, `null` if disabled. |
+| `smtp_valid`       | bool\|null   | `true` if the mailbox is confirmed, `false` if the mail server rejects it, `null` if there is no answer or the check is disabled. |
 | `smtp_response`    | string\|null | SMTP server response (if SMTP validation enabled), `null` if disabled.                    |
 | `smtp_status_code` | string\|null | Detailed SMTP status code (if SMTP validation enabled), `null` if disabled.               |
 | `timestamp`        | string       | When the validation was performed.                                                        |
@@ -345,6 +348,86 @@ if (!$result['domain_valid']) {
 }
 ```
 
+### SMTP Mailbox Check
+
+With `check_smtp` enabled, the package asks the domain's mail server whether it accepts the address. No message is sent and no paid service is used.
+
+```php
+$validator = new EmailValidator([
+    'check_smtp' => true,
+    'smtp_helo_host' => 'verify.yourdomain.com',
+    'smtp_from_email' => 'verify@yourdomain.com',
+]);
+```
+
+| `smtp_status_code`                                      | `smtp_valid` | Meaning                                                           |
+| :------------------------------------------------------ | :----------- | :---------------------------------------------------------------- |
+| `success`                                               | `true`       | The server accepts this address and rejects a made-up one         |
+| `mailbox_not_found`, `mailbox_disabled`, `mailbox_full` | `false`      | The server rejects this mailbox, so `is_valid` is `false`         |
+| `catch_all`                                             | `null`       | The domain accepts any address, so the mailbox is not confirmed   |
+| `ip_blocked`                                            | `null`       | The server refuses your IP address (blocklist, missing PTR, HELO) |
+| `server_error`, `connection_failure`, `unknown`         | `null`       | Temporary or unclear reply; try again later                       |
+
+After a mail provider refuses your IP address, the same validator instance does not contact it again. Set `smtp_check_catch_all` to `false` to skip the catch-all check; `success` then also covers catch-all domains.
+
+Many `ip_blocked` results mean the machine is not set up to talk to mail servers. It needs:
+
+- outbound port 25
+- a static IP address that is not on a blocklist (check it at https://check.spamhaus.org)
+- a PTR record that points to `smtp_helo_host`, and an A record for that name pointing back to the IP address
+
+Home and office connections usually fail the last two. Checking large lists quickly can also put a clean IP address on a blocklist.
+
+### Mailbox Verification with UseBouncer
+
+[UseBouncer](https://www.usebouncer.com) checks whether a mailbox exists from its own servers. Use it when the built-in SMTP check fails because your IP address has no PTR record, is on a blocklist, or cannot use port 25.
+
+You need an API key. Requests use paid credits, and every checked address is sent to UseBouncer, so make sure your privacy policy allows that.
+
+```php
+use KalimeroMK\EmailCheck\EmailValidator;
+
+$validator = new EmailValidator([
+    'check_usebouncer' => true,
+    'usebouncer_api_key' => getenv('USEBOUNCER_API_KEY'),
+]);
+
+$result = $validator->validate('user@example.com');
+
+$result['is_valid'];          // false only if UseBouncer reports the address as undeliverable
+$result['smtp_valid'];        // true, false, or null when the mailbox could not be confirmed
+$result['usebouncer_checks']; // full UseBouncer result: status, reason, score, catch_all, ...
+```
+
+`EmailValidator` calls UseBouncer only after the format, pattern and DNS checks pass, so those rejections cost no credits. If `check_smtp` is also enabled, a UseBouncer verdict replaces the local SMTP result.
+
+| UseBouncer status       | `is_valid` | `smtp_valid` | `smtp_status_code`                                         |
+| :---------------------- | :--------- | :----------- | :--------------------------------------------------------- |
+| `deliverable`           | `true`     | `true`       | `success` or `catch_all`                                   |
+| `risky`                 | `true`     | `null`       | `catch_all`, `mailbox_full`, `disposable` or `risky`       |
+| `undeliverable`         | `false`    | `false`      | `mailbox_not_found`, `mailbox_disabled`, `no_mx_records` or `invalid_format` |
+| `unknown`               | `true`     | `null`       | `probe_inconclusive`                                       |
+| API error or no API key | `true`     | `null`       | `api_error`, `connection_failure`, `provider_blocked` or `not_configured` |
+
+The table shows the `EmailValidator` result when `check_smtp` is off. For `risky`, `unknown` and errors, the reason is in `warnings`.
+
+To check a list in parallel, call the provider directly. Here `is_valid` is `null` when there is no verdict:
+
+```php
+use KalimeroMK\EmailCheck\Validators\UseBouncerApiValidator;
+
+$bouncer = new UseBouncerApiValidator([
+    'api_key' => getenv('USEBOUNCER_API_KEY'),
+    'timeout' => 10,       // Seconds UseBouncer may spend on one address
+    'concurrency' => 5,    // Parallel requests
+    'pause_seconds' => 60, // Pause after HTTP 401, 402, 403 or 429
+]);
+
+$results = $bouncer->validateBatch(['first@example.com', 'second@example.com']);
+```
+
+After HTTP 401, 402 (no credits), 403 or 429, no more requests are sent until the pause ends. The remaining addresses get `provider_blocked` and can be checked again later.
+
 ## ⚙️ Configuration
 
 ### Environment Variables (.env)
@@ -376,7 +459,8 @@ REDIS_DB=0
 ```env
 CHECK_SMTP=false                    # Enable SMTP validation (disabled by default)
 SMTP_TIMEOUT=10                     # SMTP connection timeout in seconds
-SMTP_FROM_EMAIL=test@example.com   # From email for SMTP validation
+SMTP_HELO_HOST=mail.yourdomain.com  # Hostname sent in HELO; defaults to this machine's FQDN
+SMTP_FROM_EMAIL=verify@yourdomain.com # MAIL FROM address; leave unset to use the null sender <>
 SMTP_FROM_NAME=Email Validator      # From name for SMTP validation
 ```
 
@@ -386,6 +470,16 @@ SMTP_FROM_NAME=Email Validator      # From name for SMTP validation
 ENABLE_PATTERN_FILTERING=true        # Enable fast pattern-based rejection
 PATTERN_STRICT_MODE=false            # Enable strict pattern validation
 ```
+
+#### UseBouncer Settings
+
+```env
+CHECK_USEBOUNCER=false
+USEBOUNCER_API_KEY=
+USEBOUNCER_TIMEOUT=10
+```
+
+In `.env`, a `#` after a space starts a comment. Put a value that contains ` #` in quotes. The loader reads the `.env` file in the package's own directory. In an application that installs the package with Composer, pass the settings to the constructor instead.
 
 ### Programmatic Configuration
 
@@ -404,8 +498,13 @@ $validator = new EmailValidator([
     'pattern_strict_mode' => false,    // Enable strict pattern validation
     'check_smtp' => false,             // Enable SMTP validation
     'smtp_timeout' => 10,              // SMTP timeout
-    'smtp_from_email' => 'test@example.com', // SMTP from email
+    'smtp_helo_host' => 'mail.yourdomain.com',    // Hostname sent in HELO (default: this machine's FQDN)
+    'smtp_from_email' => 'verify@yourdomain.com', // MAIL FROM address (default: null sender <>)
     'smtp_from_name' => 'Email Validator',   // SMTP from name
+    'smtp_check_catch_all' => true,    // Detect domains that accept any address
+    'check_usebouncer' => false,       // Enable UseBouncer mailbox verification
+    'usebouncer_api_key' => null,      // UseBouncer API key
+    'usebouncer_timeout' => 10,        // Seconds UseBouncer may spend on one address
 ]);
 ```
 
@@ -455,6 +554,16 @@ public function validate(string $email): array
 public function validateBulk(array $emails): array
 public function getConfig(): array
 public function setConfig(array $config): void
+```
+
+### UseBouncerApiValidator Class
+
+#### Methods
+
+```php
+public function validate(string $email): array
+public function validateBatch(array $emails): array
+public function isPaused(): bool
 ```
 
 ### DisposableEmailDetector Class
