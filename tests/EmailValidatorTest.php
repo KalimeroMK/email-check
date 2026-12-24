@@ -213,51 +213,6 @@ class EmailValidatorTest extends TestCase
     }
 
 
-    public function testValidateWithStrictRFC(): void
-    {
-        $validator = new EmailValidator([
-            'use_strict_rfc' => true
-        ], $this->mockDnsValidator);
-
-        $email = 'test@example.com';
-
-        $this->mockDnsValidator->expects($this->once())
-            ->method('validateDomain')
-            ->willReturn([
-                'domain' => 'example.com',
-                'has_mx' => true,
-                'response_time' => 50.0
-            ]);
-
-        $result = $validator->validate($email);
-
-        $this->assertIsArray($result);
-        $this->assertTrue($result['is_valid']);
-    }
-
-    public function testValidateWithCustomDnsServers(): void
-    {
-        $validator = new EmailValidator([
-            'dns_servers' => ['1.1.1.1', '8.8.8.8'],
-            'timeout' => 10
-        ], $this->mockDnsValidator);
-
-        $email = 'test@example.com';
-
-        $this->mockDnsValidator->expects($this->once())
-            ->method('validateDomain')
-            ->willReturn([
-                'domain' => 'example.com',
-                'has_mx' => true,
-                'response_time' => 50.0
-            ]);
-
-        $result = $validator->validate($email);
-
-        $this->assertIsArray($result);
-        $this->assertTrue($result['is_valid']);
-    }
-
     public function testValidateEmailWithDotInLocalPart(): void
     {
         $email = 'test.email@example.com';
@@ -388,7 +343,6 @@ class EmailValidatorTest extends TestCase
             'check_smtp' => false, // Disable SMTP to avoid real network calls
             'smtp_timeout' => 5,
             'smtp_from_email' => 'test@example.com',
-            'smtp_from_name' => 'Test Validator',
         ], $this->mockDnsValidator);
 
         $result = $validator->validate($email);
@@ -436,7 +390,6 @@ class EmailValidatorTest extends TestCase
             'smtp_max_checks' => 100,
             'smtp_rate_limit_delay' => 2,
             'smtp_from_email' => 'validator@test.com',
-            'smtp_from_name' => 'Email Validator Test',
         ], $this->mockDnsValidator);
 
         $result = $validator->validate($email);

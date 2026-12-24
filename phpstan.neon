@@ -5,7 +5,6 @@ parameters:
     excludePaths:
         - vendor/
         - tests/
-        - src/Data/ExistingDatabaseManager.php
         # Standalone operational CLI scripts, not part of the library's API surface
         - src/Scripts/
     ignoreErrors:

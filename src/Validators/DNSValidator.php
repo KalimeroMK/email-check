@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace KalimeroMK\EmailCheck\Validators;
 
 use KalimeroMK\EmailCheck\Interfaces\DnsCheckerInterface;
@@ -8,6 +10,12 @@ class DNSValidator implements DnsCheckerInterface
 {
     /** @var array<string, bool> */
     private array $cache = [];
+
+    /** @var array<string, list<string>> */
+    private array $mxCache = [];
+
+    /** @var array<string, list<string>> */
+    private array $aCache = [];
 
     /** @param array<string, mixed> $config */
     public function __construct(private readonly array $config = [])
@@ -27,6 +35,7 @@ class DNSValidator implements DnsCheckerInterface
             'has_a' => false,
             'has_spf' => false,
             'has_dmarc' => false,
+            'lookup_failed' => false,
             'mx_records' => [],
             'a_records' => [],
             'response_time' => 0,
@@ -44,18 +53,20 @@ class DNSValidator implements DnsCheckerInterface
                 if ($result['has_null_mx']) {
                     $result['errors'][] = 'Domain publishes a null MX and accepts no mail (RFC 7505)';
                 } else {
-                    $mxResult = $this->checkMXRecords($domain);
-                    $result['has_mx'] = $mxResult;
-                    $result['mx_records'] = [];
+                    $result['has_mx'] = $this->checkMXRecords($domain);
+                    $result['mx_records'] = array_values(array_filter($this->mxHosts($domain) ?? []));
                 }
             }
 
             // Check for A records (backup). RFC 7505 forbids this fallback for a null MX.
             if ($this->config['check_a'] && !$result['has_mx'] && !$result['has_null_mx']) {
-                $aResult = $this->checkARecords($domain);
-                $result['has_a'] = $aResult;
-                $result['a_records'] = [];
-                // For now no details for A records
+                $result['has_a'] = $this->checkARecords($domain);
+                $result['a_records'] = $this->aRecords($domain) ?? [];
+            }
+
+            if (!$result['has_mx'] && !$result['has_a'] && !$result['has_null_mx'] && $this->lookupFailed($domain)) {
+                $result['lookup_failed'] = true;
+                $result['errors'][] = 'DNS lookup failed, the domain could not be checked';
             }
 
             if (($this->config['check_spf'] ?? false)) {
@@ -91,33 +102,9 @@ class DNSValidator implements DnsCheckerInterface
      */
     public function hasNullMx(string $domain): bool
     {
-        $cacheKey = 'nullmx_' . $domain;
+        $hosts = $this->mxHosts($domain);
 
-        if (isset($this->cache[$cacheKey])) {
-            return $this->cache[$cacheKey];
-        }
-
-        $isNull = false;
-
-        try {
-            $mxRecords = [];
-            $mxWeight = [];
-
-            if (getmxrr($domain, $mxRecords, $mxWeight) && $mxRecords !== []) {
-                $hosts = array_filter(
-                    $mxRecords,
-                    static fn ($host): bool => trim((string) $host, " \t.") !== '',
-                );
-
-                $isNull = $hosts === [];
-            }
-        } catch (\Exception) {
-            // treat a lookup failure as "not a null MX" and let the normal checks decide
-        }
-
-        $this->cache[$cacheKey] = $isNull;
-
-        return $isNull;
+        return $hosts !== null && $hosts !== [] && array_filter($hosts, static fn (string $host): bool => $host !== '') === [];
     }
 
     /**
@@ -125,33 +112,9 @@ class DNSValidator implements DnsCheckerInterface
      */
     public function checkMXRecords(string $domain): bool
     {
-        // Check in cache
-        $cacheKey = 'mx_' . $domain;
-        if (isset($this->cache[$cacheKey])) {
-            return $this->cache[$cacheKey];
-        }
+        $hosts = $this->mxHosts($domain);
 
-        $hasMx = false;
-
-        try {
-            $mxRecords = [];
-            $mxWeight = [];
-
-            if (getmxrr($domain, $mxRecords, $mxWeight)) {
-                $hosts = array_filter(
-                    $mxRecords,
-                    static fn ($host): bool => trim((string) $host, " \t.") !== '',
-                );
-
-                $hasMx = $hosts !== [];
-            }
-        } catch (\Exception) {
-            // Ignore errors for now
-        }
-
-        // Save to cache
-        $this->cache[$cacheKey] = $hasMx;
-        return $hasMx;
+        return $hosts !== null && array_filter($hosts, static fn (string $host): bool => $host !== '') !== [];
     }
 
     /**
@@ -159,26 +122,99 @@ class DNSValidator implements DnsCheckerInterface
      */
     public function checkARecords(string $domain): bool
     {
-        // Check in cache
-        $cacheKey = 'a_' . $domain;
-        if (isset($this->cache[$cacheKey])) {
-            return $this->cache[$cacheKey];
+        $addresses = $this->aRecords($domain);
+
+        return $addresses !== null && $addresses !== [];
+    }
+
+    /**
+     * True when the resolver gave no answer for the domain (timeout, SERVFAIL).
+     * That says nothing about whether the domain can receive mail.
+     */
+    public function lookupFailed(string $domain): bool
+    {
+        $hosts = $this->mxHosts($domain);
+        if ($hosts === null) {
+            return true;
         }
 
-        $hasA = false;
+        return $hosts === [] && $this->aRecords($domain) === null;
+    }
+
+    /**
+     * MX hosts in priority order, with '' for a null MX. Null when the lookup failed.
+     *
+     * @return list<string>|null
+     */
+    private function mxHosts(string $domain): ?array
+    {
+        if (array_key_exists($domain, $this->mxCache)) {
+            return $this->mxCache[$domain];
+        }
+
+        $records = $this->queryRecords($domain, DNS_MX);
+        if ($records === null) {
+            // A failed lookup is not cached, the next call may get an answer
+            return null;
+        }
+
+        usort($records, static fn (array $a, array $b): int => ($a['pri'] ?? 0) <=> ($b['pri'] ?? 0));
+
+        $hosts = [];
+        foreach ($records as $record) {
+            if (($record['type'] ?? 'MX') === 'MX') {
+                $hosts[] = strtolower(trim((string) ($record['target'] ?? ''), " \t."));
+            }
+        }
+
+        return $this->mxCache[$domain] = $hosts;
+    }
+
+    /**
+     * IPv4 addresses of the domain. Null when the lookup failed.
+     *
+     * @return list<string>|null
+     */
+    private function aRecords(string $domain): ?array
+    {
+        if (array_key_exists($domain, $this->aCache)) {
+            return $this->aCache[$domain];
+        }
+
+        $records = $this->queryRecords($domain, DNS_A);
+        if ($records === null) {
+            return null;
+        }
+
+        $addresses = [];
+        foreach ($records as $record) {
+            if (isset($record['ip'])) {
+                $addresses[] = (string) $record['ip'];
+            }
+        }
+
+        return $this->aCache[$domain] = $addresses;
+    }
+
+    /**
+     * Asks the resolver. An empty list means the name has no such records,
+     * null means the resolver did not answer.
+     *
+     * @return list<array<string, mixed>>|null
+     */
+    protected function queryRecords(string $host, int $type): ?array
+    {
+        if ($host === '' || filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) === false) {
+            return [];
+        }
 
         try {
-            $ip = gethostbyname($domain);
-            if ($ip !== $domain && filter_var($ip, FILTER_VALIDATE_IP)) {
-                $hasA = true;
-            }
-        } catch (\Exception) {
-            // Ignore errors for now
+            $records = @dns_get_record($host, $type);
+        } catch (\Throwable) {
+            return null;
         }
 
-        // Save to cache
-        $this->cache[$cacheKey] = $hasA;
-        return $hasA;
+        return $records === false ? null : array_values($records);
     }
 
     /**
@@ -252,6 +288,8 @@ class DNSValidator implements DnsCheckerInterface
     public function clearCache(): void
     {
         $this->cache = [];
+        $this->mxCache = [];
+        $this->aCache = [];
     }
 
     /**
@@ -261,8 +299,12 @@ class DNSValidator implements DnsCheckerInterface
     public function getCacheStats(): array
     {
         return [
-            'cached_domains' => count($this->cache),
-            'cache_keys' => array_keys($this->cache)
+            'cached_domains' => count($this->cache) + count($this->mxCache) + count($this->aCache),
+            'cache_keys' => array_merge(
+                array_keys($this->cache),
+                array_map(static fn (string $domain): string => 'mx_' . $domain, array_keys($this->mxCache)),
+                array_map(static fn (string $domain): string => 'a_' . $domain, array_keys($this->aCache)),
+            )
         ];
     }
 }

@@ -1,10 +1,14 @@
 <?php
 
+declare(strict_types=1);
+
 namespace KalimeroMK\EmailCheck;
 
 use KalimeroMK\EmailCheck\Interfaces\DnsCheckerInterface;
 use KalimeroMK\EmailCheck\Data\EnvFile;
 use KalimeroMK\EmailCheck\Detectors\DisposableEmailDetector;
+use KalimeroMK\EmailCheck\Detectors\FreeProviderDetector;
+use KalimeroMK\EmailCheck\Detectors\RoleAccountDetector;
 use KalimeroMK\EmailCheck\Validators\DNSValidator;
 use KalimeroMK\EmailCheck\Validators\DnsCheckerApiValidator;
 use KalimeroMK\EmailCheck\Validators\HunterApiValidator;
@@ -13,7 +17,6 @@ use KalimeroMK\EmailCheck\Validators\SMTPValidator;
 use KalimeroMK\EmailCheck\Validators\UseBouncerApiValidator;
 use KalimeroMK\EmailCheck\Validators\PatternValidator;
 use KalimeroMK\EmailCheck\Detectors\DomainSuggestion;
-use KalimeroMK\EmailCheck\Data\ConfigManager;
 use Exception;
 use Throwable;
 
@@ -35,6 +38,12 @@ class EmailValidator
 
     private readonly PatternValidator $patternValidator;
 
+    private readonly RoleAccountDetector $roleAccountDetector;
+
+    private readonly FreeProviderDetector $freeProviderDetector;
+
+    private readonly DomainSuggestion $domainSuggestion;
+
     /** @var array<string, mixed> */
     private array $config;
 
@@ -47,6 +56,7 @@ class EmailValidator
         ?ProofyApiValidator $proofyApiValidator = null,
         ?HunterApiValidator $hunterApiValidator = null,
         ?UseBouncerApiValidator $useBouncerApiValidator = null,
+        ?SMTPValidator $smtpValidator = null,
     ) {
         // Load configuration from .env file if available
         $envConfig = [];
@@ -58,14 +68,11 @@ class EmailValidator
 
         // Merge configurations: defaults < .env < user provided
         $this->config = array_merge([
-            'timeout' => 5,
-            'dns_servers' => ['8.8.8.8', '1.1.1.1'],
             'check_mx' => true,
             'check_a' => true,
             'check_spf' => false,
             'check_dmarc' => false,
             'use_advanced_validation' => true,
-            'use_strict_rfc' => false,
             'check_disposable' => false,
             'disposable_strict' => true,
             'check_smtp' => false,
@@ -90,8 +97,9 @@ class EmailValidator
             'smtp_rate_limit_delay' => 3,
             'smtp_helo_host' => null,
             'smtp_check_catch_all' => true,
+            'smtp_greylist_retries' => 0,
+            'smtp_greylist_retry_delay' => 60,
             'smtp_from_email' => null,
-            'smtp_from_name' => 'Email Validator',
         ], $envConfig, $config);
 
         if (!empty($this->config['experimental']) && is_array($this->config['experimental_providers'])) {
@@ -110,6 +118,9 @@ class EmailValidator
         $this->dnsValidator = $dnsValidator ?? new DNSValidator($this->config);
         $this->disposableDetector = new DisposableEmailDetector();
         $this->patternValidator = new PatternValidator($this->config);
+        $this->roleAccountDetector = new RoleAccountDetector();
+        $this->freeProviderDetector = new FreeProviderDetector();
+        $this->domainSuggestion = new DomainSuggestion();
 
         // Initialize SMTP validator with SMTP-specific config
         $smtpConfig = [
@@ -119,10 +130,11 @@ class EmailValidator
             'rate_limit_delay' => $this->config['smtp_rate_limit_delay'],
             'helo_host' => $this->config['smtp_helo_host'],
             'check_catch_all' => $this->config['smtp_check_catch_all'],
+            'greylist_retries' => $this->config['smtp_greylist_retries'],
+            'greylist_retry_delay' => $this->config['smtp_greylist_retry_delay'],
             'from_email' => $this->config['smtp_from_email'],
-            'from_name' => $this->config['smtp_from_name'],
         ];
-        $this->smtpValidator = new SMTPValidator($smtpConfig);
+        $this->smtpValidator = $smtpValidator ?? new SMTPValidator($smtpConfig);
         $this->dnsCheckerApiValidator = $dnsCheckerApiValidator ?? new DnsCheckerApiValidator([
             'timeout' => $this->config['dnschecker_timeout'],
             'concurrency' => $this->config['dnschecker_concurrency'],
@@ -164,16 +176,20 @@ class EmailValidator
             $config['smtp_timeout'] = (int)$env['SMTP_TIMEOUT'];
         }
 
+        if (isset($env['SMTP_GREYLIST_RETRIES'])) {
+            $config['smtp_greylist_retries'] = (int)$env['SMTP_GREYLIST_RETRIES'];
+        }
+
+        if (isset($env['SMTP_GREYLIST_RETRY_DELAY'])) {
+            $config['smtp_greylist_retry_delay'] = (int)$env['SMTP_GREYLIST_RETRY_DELAY'];
+        }
+
         if (isset($env['SMTP_HELO_HOST'])) {
             $config['smtp_helo_host'] = $env['SMTP_HELO_HOST'];
         }
 
         if (isset($env['SMTP_FROM_EMAIL'])) {
             $config['smtp_from_email'] = $env['SMTP_FROM_EMAIL'];
-        }
-
-        if (isset($env['SMTP_FROM_NAME'])) {
-            $config['smtp_from_name'] = $env['SMTP_FROM_NAME'];
         }
 
         if (isset($env['CHECK_DNSCHECKER'])) {
@@ -228,49 +244,6 @@ class EmailValidator
             $config['usebouncer_timeout'] = (int)$env['USEBOUNCER_TIMEOUT'];
         }
 
-        // Data source configuration
-        if (isset($env['DATA_SOURCE'])) {
-            $config['data_source'] = $env['DATA_SOURCE'];
-        }
-
-        if (isset($env['JSON_FILE_PATH'])) {
-            $config['json_file_path'] = $env['JSON_FILE_PATH'];
-        }
-
-        // Database configuration
-        if (isset($env['DB_HOST'])) {
-            $config['database']['host'] = $env['DB_HOST'];
-        }
-
-        if (isset($env['DB_PORT'])) {
-            $config['database']['port'] = (int)$env['DB_PORT'];
-        }
-
-        if (isset($env['DB_DATABASE'])) {
-            $config['database']['database'] = $env['DB_DATABASE'];
-        }
-
-        if (isset($env['DB_USERNAME'])) {
-            $config['database']['username'] = $env['DB_USERNAME'];
-        }
-
-        if (isset($env['DB_PASSWORD'])) {
-            $config['database']['password'] = $env['DB_PASSWORD'];
-        }
-
-        if (isset($env['DB_CHARSET'])) {
-            $config['database']['charset'] = $env['DB_CHARSET'];
-        }
-
-        if (isset($env['DB_COLLATION'])) {
-            $config['database']['collation'] = $env['DB_COLLATION'];
-        }
-
-        // Other configuration options
-        if (isset($env['TIMEOUT'])) {
-            $config['timeout'] = (int)$env['TIMEOUT'];
-        }
-
         if (isset($env['CHECK_DISPOSABLE'])) {
             $config['check_disposable'] = filter_var($env['CHECK_DISPOSABLE'], FILTER_VALIDATE_BOOLEAN);
         }
@@ -287,18 +260,6 @@ class EmailValidator
             $config['pattern_strict_mode'] = filter_var($env['PATTERN_STRICT_MODE'], FILTER_VALIDATE_BOOLEAN);
         }
 
-        if (isset($env['VALIDATION_METHOD'])) {
-            $config['validation_method'] = $env['VALIDATION_METHOD'];
-        }
-
-        if (isset($env['DEBUG'])) {
-            $config['debug'] = filter_var($env['DEBUG'], FILTER_VALIDATE_BOOLEAN);
-        }
-
-        if (isset($env['VERBOSE'])) {
-            $config['verbose'] = filter_var($env['VERBOSE'], FILTER_VALIDATE_BOOLEAN);
-        }
-
         return $config;
     }
 
@@ -310,6 +271,11 @@ class EmailValidator
     {
         $result = $this->createBaseResult($email);
 
+        // The checks run on the address without surrounding whitespace and with an ASCII domain
+        $email = $this->normalizeEmail($email);
+        $result['role_account'] = $this->roleAccountDetector->isRoleAccount($email);
+        $result['free_provider'] = $this->freeProviderDetector->isFreeProvider($email);
+
         // 0. Pattern filtering (fast rejection of known invalid patterns)
         if ($this->config['enable_pattern_filtering']) {
             $patternResult = $this->patternValidator->validate($email);
@@ -320,7 +286,7 @@ class EmailValidator
             if (!$patternResult['pattern_valid']) {
                 $result['errors'] = array_merge($result['errors'], $patternResult['errors']);
                 $result['smtp_status_code'] = 'invalid_format';
-                return $result;
+                return $this->withVerdict($result, $email, 'undeliverable', 'invalid_email');
             }
 
             if (!empty($patternResult['warnings'])) {
@@ -332,7 +298,7 @@ class EmailValidator
         if (!$this->isValidFormat($email)) {
             $result['errors'][] = 'Invalid email format';
             $result['smtp_status_code'] = 'invalid_format';
-            return $result;
+            return $this->withVerdict($result, $email, 'undeliverable', 'invalid_email');
         }
 
         // 1.1. Disposable email check (if enabled)
@@ -343,7 +309,7 @@ class EmailValidator
             if ($isDisposable) {
                 if ($this->config['disposable_strict']) {
                     $result['errors'][] = 'Disposable email address not allowed';
-                    return $result;
+                    return $this->withVerdict($result, $email, 'risky', 'low_quality');
                 }
 
                 $result['warnings'][] = 'Disposable email address detected';
@@ -355,7 +321,7 @@ class EmailValidator
         $domain = $atPos ? substr($atPos, 1) : '';
         if ($domain === '' || $domain === '0') {
             $result['errors'][] = 'No domain found';
-            return $result;
+            return $this->withVerdict($result, $email, 'undeliverable', 'invalid_email');
         }
 
         // 2.1. Handle IDN (Internationalized Domain Names) conversion
@@ -365,11 +331,18 @@ class EmailValidator
         $dnsResult = $this->dnsValidator->validateDomain($domain);
         $result['dns_checks'] = $dnsResult;
 
-        // More strict DNS validation - require MX records, not just A records
-        $domainValid = ($dnsResult['has_mx'] ?? false);
+        // Without MX records mail goes to the domain's own address (RFC 5321, 5.1),
+        // unless the domain publishes a null MX (RFC 7505)
+        $hasMx = (bool)($dnsResult['has_mx'] ?? false);
+        $domainValid = $hasMx || (($dnsResult['has_a'] ?? false) && !($dnsResult['has_null_mx'] ?? false));
+        $lookupFailed = !$domainValid && !empty($dnsResult['lookup_failed']);
         $result['domain_valid'] = $domainValid;
 
         $dnsWarnings = [];
+
+        if ($domainValid && !$hasMx) {
+            $dnsWarnings[] = 'Domain has no MX record, mail goes to its A record';
+        }
 
         if (($this->config['check_spf'] ?? false) && !($dnsResult['has_spf'] ?? false)) {
             $dnsWarnings[] = 'Domain is missing SPF record';
@@ -390,12 +363,13 @@ class EmailValidator
         }
 
         // 5. SMTP validation (if enabled)
-        if ($this->config['check_smtp']) {
+        if ($this->config['check_smtp'] && $domainValid) {
             try {
                 $smtpResult = $this->smtpValidator->validate($email);
                 $result['smtp_valid'] = $smtpResult['smtp_valid'];
                 $result['smtp_response'] = $smtpResult['smtp_response'];
                 $result['smtp_status_code'] = $smtpResult['smtp_status_code'];
+                $result['retry_after'] = $smtpResult['retry_after'] ?? null;
 
                 if ($smtpResult['smtp_valid'] !== true) {
                     $reasons = array_merge($smtpResult['errors'], $smtpResult['warnings']);
@@ -501,6 +475,10 @@ class EmailValidator
                 $result['is_disposable'] = true;
             }
 
+            if ($bouncerResult['retry_after'] !== null) {
+                $result['retry_after'] = $bouncerResult['retry_after'];
+            }
+
             if ($bouncerResult['is_valid'] === false) {
                 $providerFailed = true;
                 $result['errors'] = array_values(array_unique(array_merge($result['errors'], $bouncerResult['errors'])));
@@ -524,11 +502,9 @@ class EmailValidator
         // 6. Final validation result
         if ($domainValid && !$providerFailed) {
             $result['is_valid'] = true;
+        } elseif ($lookupFailed) {
+            $result['errors'][] = 'DNS lookup failed, the domain could not be checked';
         } elseif (!$domainValid) {
-            $result['errors'][] = 'Domain has no valid MX or A records';
-        }
-
-        if (!$domainValid && !in_array('Domain has no valid MX or A records', $result['errors'], true)) {
             $result['errors'][] = 'Domain has no valid MX or A records';
         }
 
@@ -536,7 +512,96 @@ class EmailValidator
             $result['warnings'] = array_values(array_unique($result['warnings']));
         }
 
+        [$status, $reason] = $this->verdict($result, $domainValid, $lookupFailed, $providerFailed);
+
+        return $this->withVerdict($result, $email, $status, $reason);
+    }
+
+    /**
+     * Status and reason of a fully checked address.
+     *
+     * deliverable: a mail server confirmed the mailbox. risky: the address may bounce
+     * (the domain accepts any address, the mailbox is full, the address is disposable).
+     * undeliverable: the domain takes no mail or the mail server rejected the mailbox.
+     * unknown: nobody answered the question.
+     *
+     * @param array<string, mixed> $result
+     * @return array{string, string}
+     */
+    private function verdict(array $result, bool $domainValid, bool $lookupFailed, bool $providerFailed): array
+    {
+        $bouncer = $result['usebouncer_checks'] ?? null;
+        if (is_array($bouncer) && in_array($bouncer['status'], ['deliverable', 'risky', 'undeliverable'], true)) {
+            return [$bouncer['status'], (string)$bouncer['reason']];
+        }
+
+        if ($lookupFailed) {
+            return ['unknown', 'dns_error'];
+        }
+
+        if (!$domainValid) {
+            return ['undeliverable', 'invalid_domain'];
+        }
+
+        if ($providerFailed) {
+            return ['undeliverable', 'rejected_email'];
+        }
+
+        if ($result['is_disposable']) {
+            return ['risky', 'low_quality'];
+        }
+
+        if ($result['smtp_valid'] === true) {
+            return ['deliverable', 'accepted_email'];
+        }
+
+        return match ($result['smtp_status_code']) {
+            'catch_all', 'mailbox_full' => ['risky', 'low_deliverability'],
+            null => ['unknown', 'not_checked'],
+            'connection_failure' => ['unknown', 'unavailable_smtp'],
+            default => ['unknown', 'unknown'],
+        };
+    }
+
+    /**
+     * @param array<string, mixed> $result
+     * @return array<string, mixed>
+     */
+    private function withVerdict(array $result, string $email, string $status, string $reason): array
+    {
+        $result['status'] = $status;
+        $result['reason'] = $reason;
+
+        if ($status === 'undeliverable') {
+            $suggestion = $this->domainSuggestion->suggestDomainCorrection($email);
+            if ($suggestion !== null && strcasecmp($suggestion, $email) !== 0) {
+                // Not verified, the caller should validate the suggestion before using it
+                $result['did_you_mean'] = $suggestion;
+            }
+        }
+
         return $result;
+    }
+
+    /**
+     * Removes surrounding whitespace and converts an internationalized domain to ASCII
+     */
+    private function normalizeEmail(string $email): string
+    {
+        $email = trim($email);
+        $atPos = strrpos($email, '@');
+        if ($atPos === false) {
+            return $email;
+        }
+
+        $domain = substr($email, $atPos + 1);
+        if ($domain === '' || preg_match('/[^\x20-\x7e]/', $domain) !== 1 || !function_exists('idn_to_ascii')) {
+            return $email;
+        }
+
+        $ascii = idn_to_ascii($domain, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46);
+
+        return $ascii === false ? $email : substr($email, 0, $atPos + 1) . $ascii;
     }
 
     /**
@@ -594,7 +659,7 @@ class EmailValidator
         }
 
         // Check that domain has TLD
-        if (!preg_match('/\.[a-zA-Z]{2,}$/', $domain)) {
+        if (!preg_match('/\.([a-zA-Z]{2,}|xn--[a-zA-Z0-9-]{2,})$/', $domain)) {
             return false;
         }
 
@@ -657,7 +722,7 @@ class EmailValidator
         }
 
         // Check that it has TLD
-        if (!preg_match('/\.[a-zA-Z]{2,}$/', $domain)) {
+        if (!preg_match('/\.([a-zA-Z]{2,}|xn--[a-zA-Z0-9-]{2,})$/', $domain)) {
             return false;
         }
 
@@ -689,6 +754,13 @@ class EmailValidator
             'is_valid' => false,
             'domain_valid' => false,
             'is_disposable' => false,
+            'role_account' => false,
+            'free_provider' => false,
+            // deliverable, risky, undeliverable or unknown, with the reason for it
+            'status' => 'unknown',
+            'reason' => 'not_checked',
+            'did_you_mean' => null,
+            'retry_after' => null,
             'pattern_valid' => true,
             'pattern_status' => 'passed',
             'matched_pattern' => null,
@@ -849,50 +921,6 @@ class EmailValidator
         }
 
         return $domain;
-    }
-
-    /**
-     * Gets the configured data source
-     *
-     * @return string 'database' or 'json'
-     */
-    public function getDataSource(): string
-    {
-        return $this->config['data_source'] ?? 'database';
-    }
-
-    /**
-     * Checks if database is configured as data source
-     */
-    public function useDatabase(): bool
-    {
-        return $this->getDataSource() === 'database';
-    }
-
-    /**
-     * Checks if JSON file is configured as data source
-     */
-    public function useJsonFile(): bool
-    {
-        return $this->getDataSource() === 'json';
-    }
-
-    /**
-     * Gets the JSON file path for data source
-     */
-    public function getJsonFilePath(): string
-    {
-        return $this->config['json_file_path'] ?? 'emails.json';
-    }
-
-    /**
-     * Gets database configuration
-     *
-     * @return array<string, mixed>
-     */
-    public function getDatabaseConfig(): array
-    {
-        return $this->config['database'] ?? [];
     }
 
     /**

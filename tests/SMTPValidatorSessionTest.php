@@ -52,15 +52,33 @@ class SMTPValidatorSessionTest extends TestCase
             'confirmed' => [[], true, 'success'],
             'multi-line greeting' => [['connect' => "220-hello\r\n220 ready"], true, 'success'],
             'catch-all' => [['other' => '250 OK'], null, 'catch_all'],
+            'catch-all check without reply' => [['other' => ''], null, 'unknown'],
+            'catch-all check deferred' => [['other' => '451 4.7.1 Please try again later'], null, 'unknown'],
+            'catch-all check blocklisted' => [['other' => '550 5.7.1 Client host blocked using Spamhaus'], null, 'unknown'],
+            'unknown recipient refused as relaying' => [['other' => '550 5.7.1 Relaying denied'], true, 'success'],
             'no such user' => [['user' => "550-5.1.1 The email account that you tried to reach\r\n550 5.1.1 does not exist."], false, 'mailbox_not_found'],
             'exchange online' => [['user' => '550 5.4.1 Recipient address rejected: Access denied.'], false, 'mailbox_not_found'],
-            'full' => [['user' => '552 5.2.2 The recipient inbox is out of storage space'], false, 'mailbox_full'],
-            'greylisted' => [['user' => '450 4.7.1 Greylisted, try again later'], null, 'server_error'],
+            'full' => [['user' => '552 5.2.2 The recipient inbox is out of storage space'], null, 'mailbox_full'],
+            'greylisted' => [['user' => '450 4.7.1 Greylisted, try again later'], null, 'greylisted'],
+            'deferred' => [['user' => '451 4.7.1 <user@example.com>: Recipient address rejected: Temporary deferral, try again soon'], null, 'greylisted'],
+            'mimecast network block' => [['user' => '554 Host network not allowed - https://community.mimecast.com/docs/DOC-1369#554'], null, 'ip_blocked'],
+            'access denied for this host' => [['user' => '503 5.7.0 Error: access denied for unknown[203.0.113.5]'], null, 'ip_blocked'],
+            'temporary failure' => [['user' => '451 4.3.0 Internal error'], null, 'server_error'],
+            'outlook.com no such user' => [['user' => '550 5.5.0 Requested action not taken: mailbox unavailable'], false, 'mailbox_not_found'],
+            'exim no such user' => [['user' => '550 Unrouteable address'], false, 'mailbox_not_found'],
+            'sendmail no such user' => [['user' => '553 5.3.0 <user@example.com>... Addressee unknown'], false, 'mailbox_not_found'],
+            'invalid address' => [['user' => '550 Address invalid'], false, 'mailbox_not_found'],
+            'postfix address verification' => [['user' => '550 5.1.0 Recipient address rejected: undeliverable address'], false, 'mailbox_not_found'],
+            'mailbox unavailable for policy' => [['user' => '550 Requested action not taken: mailbox unavailable, message blocked by spam policy'], null, 'server_error'],
+            'cannot verify' => [['user' => '252 Cannot VRFY user, but will accept message'], null, 'unknown'],
+            'will forward' => [['user' => '251 User not local; will forward'], true, 'success'],
+            'server without EHLO' => [['EHLO' => '502 Command not implemented'], true, 'success'],
+            'blocklisted at EHLO' => [['EHLO' => '550 5.7.1 Bad HELO, blocked using Spamhaus'], null, 'ip_blocked'],
             'relaying denied' => [['user' => '550 5.7.1 Relaying denied'], null, 'server_error'],
             'blocklisted at RCPT' => [['user' => '550 5.7.1 Service unavailable, Client host blocked using Spamhaus'], null, 'ip_blocked'],
             'blocklisted at connect' => [['connect' => '554 5.7.1 listed by zen.spamhaus.org'], null, 'ip_blocked'],
             'no reverse DNS' => [['MAIL' => '550 5.7.25 Forward-confirmed reverse DNS failed'], null, 'ip_blocked'],
-            'closed without reply' => [['HELO' => ''], null, 'connection_failure'],
+            'closed without reply' => [['EHLO' => ''], null, 'connection_failure'],
         ];
     }
 
@@ -85,11 +103,53 @@ class SMTPValidatorSessionTest extends TestCase
         $this->assertSame(1, substr_count($this->log(), 'no-such-user-'));
     }
 
+    public function testUnansweredCatchAllCheckIsRepeatedForTheNextAddress(): void
+    {
+        $validator = $this->validator(['other' => '451 4.7.1 Please try again later']);
+
+        $validator->validate('user@example.com');
+        $validator->validate('user@example.com');
+
+        $this->assertSame(2, substr_count($this->log(), 'no-such-user-'));
+    }
+
     public function testAddressLiteralIsAllowedInHelo(): void
     {
         $this->validator([], ['helo_host' => '[8.8.4.4]'])->validate('user@example.com');
 
-        $this->assertStringContainsString("HELO [8.8.4.4]\n", $this->log());
+        $this->assertStringContainsString("EHLO [8.8.4.4]\n", $this->log());
+    }
+
+    public function testHeloIsSentWhenEhloIsNotImplemented(): void
+    {
+        $this->validator(['EHLO' => '502 Command not implemented'])->validate('user@example.com');
+
+        $this->assertStringContainsString("EHLO ", $this->log());
+        $this->assertStringContainsString("HELO ", str_replace('EHLO ', '', $this->log()));
+    }
+
+    public function testGreylistedAddressReportsWhenToRetry(): void
+    {
+        $result = $this->validator(['user' => '450 4.2.0 Greylisted, see http://postgrey.schweikert.ch/help'])->validate('user@example.com');
+
+        $this->assertSame('greylisted', $result['smtp_status_code']);
+        $this->assertSame(60, $result['retry_after']);
+        $this->assertSame(1, substr_count($this->log(), "connect\n"));
+    }
+
+    public function testGreylistedAddressIsAskedAgainWhenRetriesAreConfigured(): void
+    {
+        $validator = $this->validator(
+            ['user' => '450 4.7.1 Greylisted, try again later', 'user#2' => '250 OK'],
+            ['greylist_retries' => 1, 'greylist_retry_delay' => 0]
+        );
+
+        $result = $validator->validate('user@example.com');
+
+        $this->assertTrue($result['smtp_valid']);
+        $this->assertSame('success', $result['smtp_status_code']);
+        $this->assertNull($result['retry_after']);
+        $this->assertSame(2, substr_count($this->log(), "connect\n"));
     }
 
     private function log(): string
@@ -109,23 +169,33 @@ class SMTPValidatorSessionTest extends TestCase
         file_put_contents($this->dir . '/server.php', <<<'PHP'
 <?php
 $replies = json_decode(file_get_contents(__DIR__ . '/replies.json'), true)
-    + ['connect' => '220 ready', 'HELO' => '250 hi', 'MAIL' => '250 OK', 'user' => '250 OK', 'other' => '550 5.1.1 User unknown', 'QUIT' => '221 bye'];
+    + ['connect' => '220 ready', 'EHLO' => "250-hi\r\n250 SIZE 1000000", 'HELO' => '250 hi', 'MAIL' => '250 OK', 'user' => '250 OK', 'other' => '550 5.1.1 User unknown', 'QUIT' => '221 bye'];
 $log = fn (string $line) => file_put_contents(__DIR__ . '/session.log', $line . "\n", FILE_APPEND);
 $server = stream_socket_server('tcp://127.0.0.1:0');
 file_put_contents(__DIR__ . '/port.tmp', substr(strrchr(stream_socket_get_name($server, false), ':'), 1));
 rename(__DIR__ . '/port.tmp', __DIR__ . '/port');
+$connections = 0;
 while (true) {
     $client = @stream_socket_accept($server, 60);
     if ($client === false) {
         continue;
     }
+    $connections++;
     $log('connect');
     $key = 'connect';
     while (true) {
-        if ($replies[$key] === '') {
+        // "user#2" is the reply to "user" from the second connection on
+        $reply = $replies[$key] ?? '500 unknown command';
+        for ($n = $connections; $n > 1; $n--) {
+            if (isset($replies[$key . '#' . $n])) {
+                $reply = $replies[$key . '#' . $n];
+                break;
+            }
+        }
+        if ($reply === '') {
             break;
         }
-        fwrite($client, $replies[$key] . "\r\n");
+        fwrite($client, $reply . "\r\n");
         $line = fgets($client);
         if ($line === false) {
             break;

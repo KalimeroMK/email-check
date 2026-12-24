@@ -36,11 +36,10 @@ class SMTPValidator
             'rate_limit_delay' => 3,
             'port' => 25,
             'check_catch_all' => true,
-            'local_smtp_host' => 'localhost',
-            'local_smtp_port' => 1025,
+            'greylist_retries' => 0,
+            'greylist_retry_delay' => 60,
             'helo_host' => null,
             'from_email' => null,
-            'from_name' => 'Email Validator',
         ], $config);
 
         $this->timeout = (int)$this->config['timeout'];
@@ -68,6 +67,7 @@ class SMTPValidator
             'errors' => [],
             'warnings' => [],
             'smtp_response' => null,
+            'retry_after' => null,
             'timestamp' => date('Y-m-d H:i:s'),
         ];
 
@@ -95,6 +95,10 @@ class SMTPValidator
             $result['is_valid'] = $smtpResult['valid'];
             $result['smtp_response'] = $smtpResult['response'];
             $result['smtp_status_code'] = $smtpResult['status_code'];
+            if ($smtpResult['status_code'] === 'greylisted') {
+                // Greylisting accepts the same probe once some minutes have passed
+                $result['retry_after'] = max(1, (int)$this->config['greylist_retry_delay']);
+            }
 
             if ($smtpResult['error'] !== null) {
                 $key = $smtpResult['valid'] === false ? 'errors' : 'warnings';
@@ -129,6 +133,11 @@ class SMTPValidator
 
             $result = $this->connectToSmtpServer($mxRecord, $email, $domain);
 
+            for ($retry = 0; $retry < (int)$this->config['greylist_retries'] && $result['status_code'] === 'greylisted'; $retry++) {
+                sleep(max(0, (int)$this->config['greylist_retry_delay']));
+                $result = $this->connectToSmtpServer($mxRecord, $email, $domain);
+            }
+
             // Another MX is worth trying only when this one was unreachable
             if ($result['status_code'] !== 'connection_failure') {
                 return $result;
@@ -160,11 +169,18 @@ class SMTPValidator
 
             $steps = [
                 'Connection' => null,
-                'HELO' => 'HELO ' . $this->heloHost(),
+                'EHLO' => 'EHLO ' . $this->heloHost(),
                 'MAIL FROM' => 'MAIL FROM:<' . $this->envelopeSender() . '>',
             ];
             foreach ($steps as $step => $command) {
                 $response = $this->exchange($socket, $command);
+
+                // A server that does not know EHLO answers 5xx and expects HELO (RFC 5321, 4.1.1.1)
+                if ($step === 'EHLO' && str_starts_with($response, '5') && !$this->isIpBlocked($response)) {
+                    $step = 'HELO';
+                    $response = $this->exchange($socket, 'HELO ' . $this->heloHost());
+                }
+
                 if (!$this->isPositiveResponse($response)) {
                     return $this->refusedBeforeRecipient($mxRecord, $step, $response);
                 }
@@ -173,8 +189,16 @@ class SMTPValidator
             $response = $this->exchange($socket, 'RCPT TO:<' . $email . '>');
             $statusCode = $response === '' ? 'connection_failure' : $this->analyzeSmtpResponse($response);
 
-            if ($statusCode === 'success' && $this->isCatchAll($socket, $domain)) {
-                $statusCode = 'catch_all';
+            $catchAllUnchecked = false;
+            if ($statusCode === 'success') {
+                $catchAll = $this->isCatchAll($socket, $domain);
+                if ($catchAll === true) {
+                    $statusCode = 'catch_all';
+                } elseif ($catchAll === null) {
+                    // Without that answer an accepted RCPT TO does not confirm the mailbox
+                    $statusCode = 'unknown';
+                    $catchAllUnchecked = true;
+                }
             }
             if ($statusCode === 'ip_blocked') {
                 $this->refusedBy[$this->providerOf($mxRecord)] = $statusCode;
@@ -185,13 +209,17 @@ class SMTPValidator
             return [
                 'valid' => match ($statusCode) {
                     'success' => true,
-                    'mailbox_not_found', 'mailbox_disabled', 'mailbox_full' => false,
+                    // A full mailbox exists, so it is not a rejected address
+                    'mailbox_not_found', 'mailbox_disabled' => false,
                     default => null,
                 },
                 'response' => $response,
                 'error' => match ($statusCode) {
                     'success' => null,
                     'catch_all' => 'The domain accepts mail for any address, so the mailbox is not confirmed',
+                    'unknown' => $catchAllUnchecked
+                        ? 'The server accepted the address but did not say whether it accepts any address'
+                        : 'RCPT TO command failed: ' . $response,
                     default => 'RCPT TO command failed: ' . $response,
                 },
                 'status_code' => $statusCode,
@@ -230,21 +258,33 @@ class SMTPValidator
     }
 
     /**
-     * Checks in the open session whether the domain also accepts an address that cannot exist
+     * Checks in the open session whether the domain also accepts an address that cannot exist.
+     *
+     * Null when the server gave no usable answer: some servers hold back the reply for an
+     * unknown recipient longer than the timeout, and that silence is not a rejection.
      */
-    private function isCatchAll(Socket $socket, string $domain): bool
+    private function isCatchAll(Socket $socket, string $domain): ?bool
     {
         if (!$this->config['check_catch_all']) {
             return false;
         }
 
         $domain = strtolower($domain);
-        if (!isset($this->catchAllDomains[$domain])) {
-            $response = $this->exchange($socket, 'RCPT TO:<no-such-user-' . bin2hex(random_bytes(6)) . '@' . $domain . '>');
-            $this->catchAllDomains[$domain] = $this->isPositiveResponse($response);
+        if (isset($this->catchAllDomains[$domain])) {
+            return $this->catchAllDomains[$domain];
         }
 
-        return $this->catchAllDomains[$domain];
+        $response = $this->exchange($socket, 'RCPT TO:<no-such-user-' . bin2hex(random_bytes(6)) . '@' . $domain . '>');
+        $statusCode = $response === '' ? 'connection_failure' : $this->analyzeSmtpResponse($response);
+
+        if ($statusCode === 'success') {
+            return $this->catchAllDomains[$domain] = true;
+        }
+        if (str_starts_with($response, '5') && $statusCode !== 'ip_blocked') {
+            return $this->catchAllDomains[$domain] = false;
+        }
+
+        return null;
     }
 
     /**
@@ -284,7 +324,6 @@ class SMTPValidator
     {
         $candidates = [
             $this->config['helo_host'] ?? null,
-            $this->config['local_smtp_host'] ?? null,
             gethostname() ?: null,
         ];
 
@@ -344,27 +383,38 @@ class SMTPValidator
             return 'unknown';
         }
         if ($matches[1] === '2') {
-            return 'success';
+            // 252 means "cannot verify the user, will try to deliver" and confirms nothing
+            return str_starts_with($response, '252') ? 'unknown' : 'success';
         }
         if ($this->isIpBlocked($response)) {
             return 'ip_blocked';
         }
         // 4xx is temporary (greylisting, overload) and says nothing about the mailbox
         if ($matches[1] === '4') {
-            return 'server_error';
+            return preg_match('/gr[ae]y-?list|(try|come back)( again)? (later|soon)|temporary deferral/i', $response) === 1 ? 'greylisted' : 'server_error';
         }
 
-        return match (1) {
-            preg_match('/\b5\.2\.2\b|mailbox (is )?full|over ?quota|out of storage/i', $response) => 'mailbox_full',
-            preg_match('/\b5\.2\.1\b|(account|mailbox|user)( is| has been)? (disabled|inactive)/i', $response) => 'mailbox_disabled',
-            preg_match(
-                '/\b5\.1\.(1|10)\b|5\.4\.1 recipient address rejected|NoSuchUser|does(n\'t| not) exist'
-                . '|(user|recipient|mailbox|address) (is )?(unknown|not found)|(unknown|invalid) (user|recipient|mailbox)'
-                . '|no such (user|recipient|mailbox|address)|no mailbox here/i',
-                $response
-            ) => 'mailbox_not_found',
-            default => 'server_error',
-        };
+        if (preg_match('/\b5\.2\.2\b|mailbox (is )?full|over ?quota|out of storage/i', $response) === 1) {
+            return 'mailbox_full';
+        }
+        if (preg_match('/\b5\.2\.1\b|(account|mailbox|user)( is| has been)? (disabled|inactive)/i', $response) === 1) {
+            return 'mailbox_disabled';
+        }
+
+        $notFound = preg_match(
+            '/\b5\.1\.(1|10)\b|5\.4\.1 recipient address rejected|NoSuchUser|does(n\'t| not) exist'
+            . '|(user|recipient|mailbox|address|addressee) (is )?(unknown|not found)|(unknown|invalid) (user|recipient|mailbox)'
+            . '|no such (user|recipient|mailbox|address)|no mailbox here|unrouteable address|undeliverable address/i',
+            $response
+        ) === 1;
+
+        // These texts are also used for policy refusals, so they count only when the reply names no policy
+        $notFound = $notFound || (
+            preg_match('/mailbox unavailable|(address|recipient|mailbox|user) (is )?invalid/i', $response) === 1
+            && preg_match('/spam|policy|relay|denied|blocked|reputation|authenticat|not permitted|not allowed/i', $response) !== 1
+        );
+
+        return $notFound ? 'mailbox_not_found' : 'server_error';
     }
 
     /**
@@ -374,7 +424,8 @@ class SMTPValidator
     {
         return preg_match(
             '/spamhaus|spamcop|barracudacentral|\b(rbl|dnsbl|pbl|ptr|rdns)\b|block ?list|black ?list|blocked using'
-            . '|reverse[- ](dns|host)|5\.7\.25\b|(invalid|bad) helo|helo (name|command) rejected|(poor|bad|low) reputation/i',
+            . '|reverse[- ](dns|host)|5\.7\.25\b|(invalid|bad) helo|helo (name|command) rejected|(poor|bad|low) reputation'
+            . '|host network not allowed|access denied for \S*\[[\d.]+\]/i',
             $response
         ) === 1;
     }

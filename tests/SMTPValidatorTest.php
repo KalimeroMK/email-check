@@ -20,7 +20,6 @@ class SMTPValidatorTest extends TestCase
             'max_checks' => 10,
             'rate_limit_delay' => 1,
             'from_email' => 'test@example.com',
-            'from_name' => 'Test Validator',
         ]);
     }
 
@@ -102,7 +101,6 @@ class SMTPValidatorTest extends TestCase
             'max_checks' => 2,
             'rate_limit_delay' => 0,
             'from_email' => 'test@example.com',
-            'from_name' => 'Test Validator',
         ]);
 
         $emails = [
@@ -266,7 +264,6 @@ class SMTPValidatorTest extends TestCase
                 'max_checks' => 10,
                 'rate_limit_delay' => 1,
                 'from_email' => 'test@example.com',
-                'from_name' => 'Test Validator',
             ]])
             ->onlyMethods(['validate'])
             ->getMock();

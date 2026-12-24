@@ -101,6 +101,12 @@ The `validate()` method returns an associative array with the following keys:
 | :----------------- | :----------- | :---------------------------------------------------------------------------------------- |
 | `email`            | string       | The submitted email address.                                                              |
 | `is_valid`         | bool         | `true` if the format and domain checks pass and no enabled mailbox check rejects the address. |
+| `status`           | string       | `deliverable` (a mail server confirmed the mailbox), `risky` (may bounce), `undeliverable` or `unknown` (nobody answered). |
+| `reason`           | string       | Why the address has that status, see the table below.                                     |
+| `role_account`     | bool         | `true` for an address of a function, such as `info@` or `support@`.                       |
+| `free_provider`    | bool         | `true` if the domain belongs to a free mailbox provider such as `gmail.com`.               |
+| `did_you_mean`     | string\|null | Unverified suggestion for an undeliverable address with a mistyped domain.                 |
+| `retry_after`      | int\|null    | Seconds to wait before checking a greylisted address again.                               |
 | `domain_valid`     | bool         | `true` if the domain has valid MX or A DNS records.                                       |
 | `is_disposable`    | bool         | `true` if the email is from a known disposable service.                                   |
 | `pattern_valid`    | bool         | `true` if email passes pattern filtering (fast rejection).                                |
@@ -110,6 +116,25 @@ The `validate()` method returns an associative array with the following keys:
 | `smtp_response`    | string\|null | SMTP server response (if SMTP validation enabled), `null` if disabled.                    |
 | `smtp_status_code` | string\|null | Detailed SMTP status code (if SMTP validation enabled), `null` if disabled.               |
 | `timestamp`        | string       | When the validation was performed.                                                        |
+
+`is_valid` stays `true` for an address nobody could confirm, so use `status` to tell a confirmed mailbox from an unanswered one:
+
+| `status`        | `reason`             | Meaning                                                                    |
+| :-------------- | :------------------- | :------------------------------------------------------------------------- |
+| `deliverable`   | `accepted_email`     | A mail server confirmed the mailbox                                        |
+| `risky`         | `low_deliverability` | The domain accepts any address, or the mailbox is full                     |
+| `risky`         | `low_quality`        | Disposable address                                                         |
+| `undeliverable` | `invalid_email`      | The format is invalid                                                      |
+| `undeliverable` | `invalid_domain`     | The domain has no MX or A record, or publishes a null MX                   |
+| `undeliverable` | `rejected_email`     | The mail server rejected the mailbox                                       |
+| `unknown`       | `not_checked`        | No mailbox check is enabled                                                |
+| `unknown`       | `dns_error`          | The DNS lookup failed, so the domain could not be checked (`is_valid` is `false`) |
+| `unknown`       | `unavailable_smtp`   | No mail server of the domain could be reached                              |
+| `unknown`       | `unknown`            | The mail server gave no answer about the mailbox, see `smtp_status_code`   |
+
+With `check_usebouncer` enabled, `status` and `reason` are the ones UseBouncer returns.
+
+The address is trimmed and an internationalized domain is converted to its ASCII form before the checks.
 
 ### Example Output
 
@@ -363,12 +388,24 @@ $validator = new EmailValidator([
 | `smtp_status_code`                                      | `smtp_valid` | Meaning                                                           |
 | :------------------------------------------------------ | :----------- | :---------------------------------------------------------------- |
 | `success`                                               | `true`       | The server accepts this address and rejects a made-up one         |
-| `mailbox_not_found`, `mailbox_disabled`, `mailbox_full` | `false`      | The server rejects this mailbox, so `is_valid` is `false`         |
+| `mailbox_not_found`, `mailbox_disabled`                 | `false`      | The server rejects this mailbox, so `is_valid` is `false`         |
+| `mailbox_full`                                          | `null`       | The mailbox exists but is full                                    |
+| `greylisted`                                            | `null`       | The server asks to try again later; `retry_after` says when       |
 | `catch_all`                                             | `null`       | The domain accepts any address, so the mailbox is not confirmed   |
 | `ip_blocked`                                            | `null`       | The server refuses your IP address (blocklist, missing PTR, HELO) |
 | `server_error`, `connection_failure`, `unknown`         | `null`       | Temporary or unclear reply; try again later                       |
 
 After a mail provider refuses your IP address, the same validator instance does not contact it again. Set `smtp_check_catch_all` to `false` to skip the catch-all check; `success` then also covers catch-all domains.
+
+Some servers hold back the reply for an unknown recipient for several seconds. If the catch-all check gets no answer within `smtp_timeout`, the address is reported as `unknown`, so keep the timeout at 10 seconds or more.
+
+A greylisted address is not asked again by default. Set `smtp_greylist_retries` to repeat the check in the same call after `smtp_greylist_retry_delay` seconds, or check the address again yourself after `retry_after` seconds.
+
+To measure the checks against a list verified by UseBouncer, save its response objects as a JSON list in `output/bouncer-responses.json` and run:
+
+```bash
+php src/Scripts/compare-with-reference.php --helo=mail.yourdomain.com
+```
 
 Many `ip_blocked` results mean the machine is not set up to talk to mail servers. It needs:
 
@@ -451,7 +488,6 @@ EMAIL_DNS_CACHE_DRIVER=file  # Cache driver: 'file', 'redis', 'array', 'null' (f
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 REDIS_PASSWORD=
-REDIS_DB=0
 ```
 
 #### SMTP Validation Settings
@@ -459,9 +495,10 @@ REDIS_DB=0
 ```env
 CHECK_SMTP=false                    # Enable SMTP validation (disabled by default)
 SMTP_TIMEOUT=10                     # SMTP connection timeout in seconds
-SMTP_HELO_HOST=mail.yourdomain.com  # Hostname sent in HELO; defaults to this machine's FQDN
+SMTP_HELO_HOST=mail.yourdomain.com  # Hostname sent in EHLO; defaults to this machine's FQDN
 SMTP_FROM_EMAIL=verify@yourdomain.com # MAIL FROM address; leave unset to use the null sender <>
-SMTP_FROM_NAME=Email Validator      # From name for SMTP validation
+SMTP_GREYLIST_RETRIES=0             # Times a greylisted address is asked again in the same call
+SMTP_GREYLIST_RETRY_DELAY=60        # Seconds to wait before asking a greylisted address again
 ```
 
 #### Pattern Filtering Configuration
@@ -487,8 +524,6 @@ The `EmailValidator` accepts configuration options:
 
 ```php
 $validator = new EmailValidator([
-    'timeout' => 5,                    // DNS query timeout in seconds
-    'dns_servers' => ['8.8.8.8', '1.1.1.1'], // DNS servers to use
     'check_mx' => true,                // Check MX records
     'check_a' => true,                 // Check A records as fallback
     'check_spf' => false,              // Check SPF records
@@ -498,10 +533,11 @@ $validator = new EmailValidator([
     'pattern_strict_mode' => false,    // Enable strict pattern validation
     'check_smtp' => false,             // Enable SMTP validation
     'smtp_timeout' => 10,              // SMTP timeout
-    'smtp_helo_host' => 'mail.yourdomain.com',    // Hostname sent in HELO (default: this machine's FQDN)
+    'smtp_helo_host' => 'mail.yourdomain.com',    // Hostname sent in EHLO (default: this machine's FQDN)
     'smtp_from_email' => 'verify@yourdomain.com', // MAIL FROM address (default: null sender <>)
-    'smtp_from_name' => 'Email Validator',   // SMTP from name
     'smtp_check_catch_all' => true,    // Detect domains that accept any address
+    'smtp_greylist_retries' => 0,      // Times a greylisted address is asked again in the same call
+    'smtp_greylist_retry_delay' => 60, // Seconds to wait before asking a greylisted address again
     'check_usebouncer' => false,       // Enable UseBouncer mailbox verification
     'usebouncer_api_key' => null,      // UseBouncer API key
     'usebouncer_timeout' => 10,        // Seconds UseBouncer may spend on one address

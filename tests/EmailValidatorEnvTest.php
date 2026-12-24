@@ -27,6 +27,9 @@ class EmailValidatorEnvTest extends TestCase
         // Restore original .env if it existed
         if (file_exists($this->originalEnvFile . '.backup')) {
             rename($this->originalEnvFile . '.backup', $this->originalEnvFile);
+        } elseif (file_exists($this->originalEnvFile)) {
+            // The test wrote this file, there was none before it
+            unlink($this->originalEnvFile);
         }
 
         // Clean up test files
@@ -39,7 +42,7 @@ class EmailValidatorEnvTest extends TestCase
     public function testEmailValidatorReadsSmtpFromEnvFile(): void
     {
         // Create test .env file with SMTP enabled
-        $envContent = "CHECK_SMTP=true\nSMTP_TIMEOUT=15\nSMTP_FROM_EMAIL=test@env.com\nSMTP_FROM_NAME=Env Test";
+        $envContent = "CHECK_SMTP=true\nSMTP_TIMEOUT=15\nSMTP_FROM_EMAIL=test@env.com";
         file_put_contents($this->testEnvFile, $envContent);
 
         // Copy test env to main .env
@@ -56,7 +59,6 @@ class EmailValidatorEnvTest extends TestCase
         $this->assertTrue($config['check_smtp'], 'SMTP should be enabled from .env file');
         $this->assertEquals(15, $config['smtp_timeout'], 'SMTP timeout should be read from .env file');
         $this->assertEquals('test@env.com', $config['smtp_from_email'], 'SMTP from email should be read from .env file');
-        $this->assertEquals('Env Test', $config['smtp_from_name'], 'SMTP from name should be read from .env file');
     }
 
     public function testEmailValidatorReadsSmtpDisabledFromEnvFile(): void
@@ -79,6 +81,23 @@ class EmailValidatorEnvTest extends TestCase
         $this->assertFalse($config['check_smtp'], 'SMTP should be disabled from .env file');
         $this->assertEquals(5, $config['smtp_timeout'], 'SMTP timeout should be read from .env file');
         $this->assertEquals('disabled@env.com', $config['smtp_from_email'], 'SMTP from email should be read from .env file');
+    }
+
+    public function testEmailValidatorReadsDisposableConfigFromEnvFile(): void
+    {
+        file_put_contents($this->originalEnvFile, "CHECK_DISPOSABLE=true\nDISPOSABLE_STRICT=false");
+
+        $validator = new EmailValidator();
+
+        $this->assertTrue($validator->getConfig('check_disposable'));
+        $this->assertFalse($validator->getConfig('disposable_strict'));
+    }
+
+    public function testEmailValidatorTreatsAnUnclearBooleanAsFalse(): void
+    {
+        file_put_contents($this->originalEnvFile, "CHECK_DISPOSABLE=maybe");
+
+        $this->assertFalse((new EmailValidator())->getConfig('check_disposable'));
     }
 
     public function testEmailValidatorWorksWithoutEnvFile(): void
@@ -134,7 +153,7 @@ class EmailValidatorEnvTest extends TestCase
     public function testEmailValidatorValidatesWithEnvSmtpSettings(): void
     {
         // Create test .env file with SMTP enabled
-        $envContent = "CHECK_SMTP=false\nSMTP_TIMEOUT=5\nSMTP_FROM_EMAIL=validator@test.com\nSMTP_FROM_NAME=Env Validator";
+        $envContent = "CHECK_SMTP=false\nSMTP_TIMEOUT=5\nSMTP_FROM_EMAIL=validator@test.com";
         file_put_contents($this->testEnvFile, $envContent);
 
         // Copy test env to main .env

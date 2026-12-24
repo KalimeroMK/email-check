@@ -16,7 +16,6 @@ class SMTPValidatorStatusCodesTest extends TestCase
         $this->validator = new SMTPValidator([
             'timeout' => 1, // Short timeout for testing
             'from_email' => 'test@example.com',
-            'from_name' => 'Test Validator',
             'max_checks' => 1, // Limit checks to avoid real network calls
         ]);
     }

@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace KalimeroMK\EmailCheck\Validators;
 
 use KalimeroMK\EmailCheck\Interfaces\DnsCheckerInterface;
@@ -79,6 +81,11 @@ class CachedDnsValidator implements DnsCheckerInterface
         $result = $this->dnsValidator->validateDomain($domain);
         $result['from_cache'] = false;
         $result['cache_driver'] = $this->cacheDriver;
+
+        // A failed lookup says nothing about the domain, so it must not be remembered
+        if (!empty($result['lookup_failed'])) {
+            return $result;
+        }
 
         try {
             $this->cache->set($cacheKey, $result, $this->cacheTtl);
