@@ -7,7 +7,8 @@ declare(strict_types=1);
  *
  * Usage:
  *   php src/Scripts/compare-with-reference.php [reference.json] [--workers=8] [--timeout=10]
- *       [--helo=mail.example.com] [--from=probe@example.com] [--no-smtp] [--save=rows.json]
+ *       [--helo=mail.example.com] [--from=probe@example.com] [--proxy=socks5://127.0.0.1:1080]
+ *       [--no-smtp] [--save=rows.json]
  *
  * The reference is a JSON list of UseBouncer response objects (default
  * output/bouncer-responses.json). It holds real addresses, keep it out of the repository.
@@ -17,7 +18,7 @@ use KalimeroMK\EmailCheck\EmailValidator;
 
 require __DIR__ . '/../../vendor/autoload.php';
 
-$options = ['workers' => '8', 'timeout' => '10', 'helo' => null, 'from' => null, 'no-smtp' => false, 'save' => null, 'shard' => null];
+$options = ['workers' => '8', 'timeout' => '10', 'helo' => null, 'from' => null, 'proxy' => null, 'no-smtp' => false, 'save' => null, 'shard' => null];
 $file = __DIR__ . '/../../output/bouncer-responses.json';
 foreach (array_slice($argv, 1) as $argument) {
     if (preg_match('/^--([a-z-]+)(?:=(.*))?$/', $argument, $matches) === 1 && array_key_exists($matches[1], $options)) {
@@ -42,6 +43,7 @@ if (is_string($options['shard'])) {
         'smtp_timeout' => (int) $options['timeout'],
         'smtp_helo_host' => $options['helo'],
         'smtp_from_email' => $options['from'],
+        'smtp_proxy' => $options['proxy'],
     ]);
 
     foreach ($reference as $index => $row) {
@@ -70,7 +72,7 @@ $workers = max(1, min((int) $options['workers'], count($reference)));
 $processes = [];
 for ($shard = 0; $shard < $workers; $shard++) {
     $command = [PHP_BINARY, __FILE__, $file, "--shard={$shard}/{$workers}", '--timeout=' . $options['timeout']];
-    foreach (['helo', 'from'] as $name) {
+    foreach (['helo', 'from', 'proxy'] as $name) {
         if (is_string($options[$name])) {
             $command[] = "--{$name}=" . $options[$name];
         }

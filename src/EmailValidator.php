@@ -96,6 +96,7 @@ class EmailValidator
             'smtp_max_checks' => 50,
             'smtp_rate_limit_delay' => 3,
             'smtp_helo_host' => null,
+            'smtp_proxy' => null,
             'smtp_check_catch_all' => true,
             'smtp_greylist_retries' => 0,
             'smtp_greylist_retry_delay' => 60,
@@ -129,6 +130,7 @@ class EmailValidator
             'max_checks' => $this->config['smtp_max_checks'],
             'rate_limit_delay' => $this->config['smtp_rate_limit_delay'],
             'helo_host' => $this->config['smtp_helo_host'],
+            'proxy' => $this->config['smtp_proxy'],
             'check_catch_all' => $this->config['smtp_check_catch_all'],
             'greylist_retries' => $this->config['smtp_greylist_retries'],
             'greylist_retry_delay' => $this->config['smtp_greylist_retry_delay'],
@@ -182,6 +184,10 @@ class EmailValidator
 
         if (isset($env['SMTP_GREYLIST_RETRY_DELAY'])) {
             $config['smtp_greylist_retry_delay'] = (int)$env['SMTP_GREYLIST_RETRY_DELAY'];
+        }
+
+        if (isset($env['SMTP_PROXY']) && $env['SMTP_PROXY'] !== '') {
+            $config['smtp_proxy'] = $env['SMTP_PROXY'];
         }
 
         if (isset($env['SMTP_HELO_HOST'])) {

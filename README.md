@@ -22,6 +22,7 @@ A lightweight PHP library for advanced email address validation. It performs mul
   - [Mass Email Validation](#mass-email-validation)
   - [Domain Suggestions](#domain-suggestions)
   - [SMTP Mailbox Check](#smtp-mailbox-check)
+  - [Setting Up a Server for the SMTP Check](#setting-up-a-server-for-the-smtp-check)
   - [Mailbox Verification with UseBouncer](#mailbox-verification-with-usebouncer)
 - [Configuration](#configuration)
 - [Testing](#testing)
@@ -377,6 +378,8 @@ if (!$result['domain_valid']) {
 
 With `check_smtp` enabled, the package asks the domain's mail server whether it accepts the address. No message is sent and no paid service is used.
 
+Mail servers answer only an IP address they trust. If the results are `ip_blocked`, see [Setting Up a Server for the SMTP Check](#setting-up-a-server-for-the-smtp-check).
+
 ```php
 $validator = new EmailValidator([
     'check_smtp' => true,
@@ -401,19 +404,135 @@ Some servers hold back the reply for an unknown recipient for several seconds. I
 
 A greylisted address is not asked again by default. Set `smtp_greylist_retries` to repeat the check in the same call after `smtp_greylist_retry_delay` seconds, or check the address again yourself after `retry_after` seconds.
 
+### Setting Up a Server for the SMTP Check
+
+The SMTP check gives an answer only when the mail server accepts a connection from your IP address. Home, office and most cloud addresses are refused: they are on a blocklist such as Spamhaus PBL, or they have no PTR record. In the result this shows as `smtp_status_code` `ip_blocked`.
+
+You need one server with a clean address. The package does not have to run on it. It can stay on your own machine and send only the SMTP session through that server.
+
+#### What the server needs
+
+| Requirement               | Why                                                                 |
+| :------------------------ | :------------------------------------------------------------------ |
+| Static public IPv4        | The PTR record and the reputation belong to this address            |
+| Outbound port 25 open     | Mail servers accept mail for their domains only on port 25          |
+| Address on no blocklist   | A listed address is refused before the mailbox is asked about       |
+| PTR record you can set    | Mail servers refuse an address without a matching reverse DNS name  |
+| SSH access                | The SSH connection is the proxy, nothing else is installed          |
+
+The smallest VPS is enough, because it only forwards connections. Many providers close outbound port 25 on new accounts and open it on request, so check their policy before you order. A VPN does not work: VPN providers block port 25 and their addresses are shared and listed.
+
+You also need a domain whose DNS you can edit. The examples use `yourdomain.com`, the host name `verify.yourdomain.com` and the server address `203.0.113.5`.
+
+#### 1. Check the address before anything else
+
+On the server:
+
+```bash
+# Outbound port 25: must print "succeeded" or "open"
+nc -vz gmail-smtp-in.l.google.com 25
+
+# Blocklist: must print nothing. Write the address backwards: 203.0.113.5 becomes 5.113.0.203
+dig +short 5.113.0.203.zen.spamhaus.org
+```
+
+If port 25 is closed, ask the provider to open it. If the blocklist query prints an address such as `127.0.0.4`, the IP is listed: release it and take another one. Run the query on the server or through your provider's resolver, because Spamhaus does not answer public resolvers such as `8.8.8.8`.
+
+#### 2. Set the DNS records
+
+| Where                          | Record                                           |
+| :----------------------------- | :----------------------------------------------- |
+| Your DNS                       | `verify.yourdomain.com.  A  203.0.113.5`         |
+| Server provider's panel (rDNS) | `203.0.113.5  PTR  verify.yourdomain.com`        |
+| Your DNS                       | `yourdomain.com.  MX  10 <your mail server>`     |
+| Your DNS                       | `yourdomain.com.  TXT  "v=spf1 ip4:203.0.113.5 ~all"` (add `ip4:203.0.113.5` to an SPF record you already have) |
+
+The A and PTR records must name each other. Check both directions:
+
+```bash
+dig +short verify.yourdomain.com      # 203.0.113.5
+dig +short -x 203.0.113.5             # verify.yourdomain.com.
+```
+
+The MX record is for the address in `smtp_from_email`. Mail servers reject a sender on a domain that cannot receive mail. Without `smtp_from_email` the package uses the null sender `<>`, which some servers also refuse.
+
+#### 3. Open the tunnel
+
+On the machine where the package runs:
+
+```bash
+ssh -N -D 127.0.0.1:1080 user@verify.yourdomain.com
+```
+
+This opens a SOCKS5 proxy on port 1080 of your own machine. It works for as long as the command runs. To have it reconnect by itself, install `autossh` and run:
+
+```bash
+autossh -M 0 -f -N -D 127.0.0.1:1080 \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+    user@verify.yourdomain.com
+```
+
+Check that traffic leaves from the server:
+
+```bash
+curl --socks5-hostname 127.0.0.1:1080 https://api.ipify.org   # 203.0.113.5
+```
+
+#### 4. Configure the package
+
+```php
+$validator = new EmailValidator([
+    'check_smtp' => true,
+    'smtp_proxy' => 'socks5://127.0.0.1:1080',
+    'smtp_helo_host' => 'verify.yourdomain.com', // the PTR name of the server, not of this machine
+    'smtp_from_email' => 'verify@yourdomain.com',
+]);
+```
+
+Or in `.env`:
+
+```env
+CHECK_SMTP=true
+SMTP_PROXY=socks5://127.0.0.1:1080
+SMTP_HELO_HOST=verify.yourdomain.com
+SMTP_FROM_EMAIL=verify@yourdomain.com
+```
+
+`socks5://user:password@host:port` is accepted for a proxy that asks for a login. If the package runs on the server itself, leave `smtp_proxy` out and set only `smtp_helo_host` and `smtp_from_email`.
+
+#### 5. Test it
+
+```php
+$result = $validator->validate('someone@gmail.com');
+
+echo $result['status'], ' ', $result['smtp_status_code'], PHP_EOL;
+echo $result['smtp_response'], PHP_EOL;
+```
+
+| `smtp_status_code`   | What it tells you about the setup                                                         |
+| :------------------- | :---------------------------------------------------------------------------------------- |
+| `success`, `catch_all`, `mailbox_not_found` | The setup works                                                    |
+| `ip_blocked`         | The reply in `smtp_response` names the reason: a blocklist, the PTR record or the EHLO name |
+| `connection_failure` | The tunnel is down, or port 25 is closed on the server                                    |
+| `greylisted`         | The setup works, check the address again after `retry_after` seconds                      |
+
+#### Keeping the address clean
+
+- Check a few addresses per provider at a time. `SMTPValidator::validateBatch()` pauses `rate_limit_delay` seconds after every `max_connections` checks and stops after `max_checks`.
+- A new address that asks one provider about hundreds of mailboxes in a row gets blocked. Start with small lists and raise the volume over days.
+- After `ip_blocked` from a provider, the same validator instance does not contact that provider again. Find the reason in `smtp_response` before you run the list again.
+- Read the acceptable use policy of the server provider. Some forbid bulk address verification.
+- Domains that accept any address (`catch_all`) stay unconfirmed with any setup.
+
+#### Measuring the result
+
 To measure the checks against a list verified by UseBouncer, save its response objects as a JSON list in `output/bouncer-responses.json` and run:
 
 ```bash
 php src/Scripts/compare-with-reference.php --helo=mail.yourdomain.com
 ```
 
-Many `ip_blocked` results mean the machine is not set up to talk to mail servers. It needs:
-
-- outbound port 25
-- a static IP address that is not on a blocklist (check it at https://check.spamhaus.org)
-- a PTR record that points to `smtp_helo_host`, and an A record for that name pointing back to the IP address
-
-Home and office connections usually fail the last two. Checking large lists quickly can also put a clean IP address on a blocklist.
+Add `--proxy=socks5://127.0.0.1:1080 --from=verify@yourdomain.com` to run it through the tunnel. The output counts the addresses per `smtp_status_code`, so it shows how many are still `ip_blocked`.
 
 ### Mailbox Verification with UseBouncer
 
@@ -497,6 +616,7 @@ CHECK_SMTP=false                    # Enable SMTP validation (disabled by defaul
 SMTP_TIMEOUT=10                     # SMTP connection timeout in seconds
 SMTP_HELO_HOST=mail.yourdomain.com  # Hostname sent in EHLO; defaults to this machine's FQDN
 SMTP_FROM_EMAIL=verify@yourdomain.com # MAIL FROM address; leave unset to use the null sender <>
+SMTP_PROXY=socks5://127.0.0.1:1080  # Send the SMTP check through a SOCKS5 proxy
 SMTP_GREYLIST_RETRIES=0             # Times a greylisted address is asked again in the same call
 SMTP_GREYLIST_RETRY_DELAY=60        # Seconds to wait before asking a greylisted address again
 ```
@@ -535,6 +655,7 @@ $validator = new EmailValidator([
     'smtp_timeout' => 10,              // SMTP timeout
     'smtp_helo_host' => 'mail.yourdomain.com',    // Hostname sent in EHLO (default: this machine's FQDN)
     'smtp_from_email' => 'verify@yourdomain.com', // MAIL FROM address (default: null sender <>)
+    'smtp_proxy' => null,              // SOCKS5 proxy for the SMTP check, e.g. 'socks5://127.0.0.1:1080'
     'smtp_check_catch_all' => true,    // Detect domains that accept any address
     'smtp_greylist_retries' => 0,      // Times a greylisted address is asked again in the same call
     'smtp_greylist_retry_delay' => 60, // Seconds to wait before asking a greylisted address again

@@ -40,6 +40,7 @@ class SMTPValidator
             'greylist_retry_delay' => 60,
             'helo_host' => null,
             'from_email' => null,
+            'proxy' => null,
         ], $config);
 
         $this->timeout = (int)$this->config['timeout'];
@@ -163,8 +164,20 @@ class SMTPValidator
             socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, ['sec' => $this->timeout, 'usec' => 0]);
             socket_set_option($socket, SOL_SOCKET, SO_SNDTIMEO, ['sec' => $this->timeout, 'usec' => 0]);
 
-            if (!@socket_connect($socket, $mxRecord, (int)$this->config['port'])) {
-                return $this->noAnswer('connection_failure', 'Failed to connect to SMTP server ' . $mxRecord);
+            $proxy = $this->proxy();
+            if ($proxy === null) {
+                if (!@socket_connect($socket, $mxRecord, (int)$this->config['port'])) {
+                    return $this->noAnswer('connection_failure', 'Failed to connect to SMTP server ' . $mxRecord);
+                }
+            } else {
+                if (!@socket_connect($socket, $proxy['host'], $proxy['port'])) {
+                    return $this->noAnswer('connection_failure', 'Failed to connect to the SOCKS5 proxy ' . $proxy['host'] . ':' . $proxy['port']);
+                }
+
+                $refusal = $this->connectThroughProxy($socket, $proxy, $mxRecord, (int)$this->config['port']);
+                if ($refusal !== null) {
+                    return $this->noAnswer('connection_failure', $refusal);
+                }
             }
 
             $steps = [
@@ -227,6 +240,99 @@ class SMTPValidator
         } finally {
             socket_close($socket);
         }
+    }
+
+    /**
+     * The SOCKS5 proxy the SMTP session goes through, so that the mail server sees
+     * the address of the proxy. Format: socks5://[user:password@]host:port
+     *
+     * @return array{host: string, port: int, user: string|null, password: string|null}|null
+     */
+    private function proxy(): ?array
+    {
+        $proxy = $this->config['proxy'] ?? null;
+        if (!is_string($proxy) || trim($proxy) === '') {
+            return null;
+        }
+
+        $parts = parse_url(trim($proxy));
+        if (!is_array($parts) || !isset($parts['host']) || !in_array($parts['scheme'] ?? 'socks5', ['socks5', 'socks5h'], true)) {
+            throw new Exception('Invalid proxy, expected socks5://host:port');
+        }
+
+        return [
+            'host' => $parts['host'],
+            'port' => $parts['port'] ?? 1080,
+            'user' => isset($parts['user']) ? rawurldecode($parts['user']) : null,
+            'password' => isset($parts['pass']) ? rawurldecode($parts['pass']) : null,
+        ];
+    }
+
+    /**
+     * Asks the SOCKS5 proxy (RFC 1928) to connect to the mail server.
+     * Returns null on success, or the reason the proxy gave no connection.
+     *
+     * @param array{host: string, port: int, user: string|null, password: string|null} $proxy
+     */
+    private function connectThroughProxy(Socket $socket, array $proxy, string $host, int $port): ?string
+    {
+        $withLogin = $proxy['user'] !== null;
+        @socket_write($socket, $withLogin ? "\x05\x02\x00\x02" : "\x05\x01\x00");
+
+        $method = $this->readBytes($socket, 2);
+        if ($method === null || $method[0] !== "\x05" || $method[1] === "\xff") {
+            return 'The SOCKS5 proxy refused the connection';
+        }
+
+        if ($method[1] === "\x02") {
+            if (!$withLogin) {
+                return 'The SOCKS5 proxy asks for a user name and password';
+            }
+
+            // User name and password (RFC 1929)
+            $user = (string)$proxy['user'];
+            $password = (string)$proxy['password'];
+            @socket_write($socket, "\x01" . chr(strlen($user)) . $user . chr(strlen($password)) . $password);
+
+            $login = $this->readBytes($socket, 2);
+            if ($login === null || $login[1] !== "\x00") {
+                return 'The SOCKS5 proxy rejected the user name or password';
+            }
+        }
+
+        // The proxy resolves the host name, so the lookup also happens on its side
+        @socket_write($socket, "\x05\x01\x00\x03" . chr(strlen($host)) . $host . pack('n', $port));
+
+        $reply = $this->readBytes($socket, 4);
+        if ($reply === null || $reply[1] !== "\x00") {
+            return 'The SOCKS5 proxy could not connect to ' . $host
+                . ($reply === null ? '' : ' (reply code ' . ord($reply[1]) . ')');
+        }
+
+        // The rest of the reply is the address the proxy connected from
+        $addressLength = match ($reply[3]) {
+            "\x01" => 4,
+            "\x04" => 16,
+            default => ord($this->readBytes($socket, 1) ?? "\x00"),
+        };
+
+        return $this->readBytes($socket, $addressLength + 2) === null
+            ? 'The SOCKS5 proxy closed the connection to ' . $host
+            : null;
+    }
+
+    private function readBytes(Socket $socket, int $length): ?string
+    {
+        $bytes = '';
+        while (strlen($bytes) < $length) {
+            $chunk = @socket_read($socket, $length - strlen($bytes));
+            if ($chunk === false || $chunk === '') {
+                return null;
+            }
+            $bytes .= $chunk;
+        }
+
+        return $bytes;
     }
 
     /**

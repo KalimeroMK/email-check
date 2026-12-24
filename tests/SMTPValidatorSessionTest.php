@@ -16,13 +16,18 @@ class SMTPValidatorSessionTest extends TestCase
     /** @var resource|null */
     private $server = null;
 
+    /** @var resource|null */
+    private $proxy = null;
+
     private string $dir = '';
 
     protected function tearDown(): void
     {
-        if (is_resource($this->server)) {
-            proc_terminate($this->server);
-            proc_close($this->server);
+        foreach ([$this->server, $this->proxy] as $process) {
+            if (is_resource($process)) {
+                proc_terminate($process);
+                proc_close($process);
+            }
         }
         if ($this->dir !== '') {
             array_map('unlink', glob($this->dir . '/*') ?: []);
@@ -152,9 +157,99 @@ class SMTPValidatorSessionTest extends TestCase
         $this->assertSame(2, substr_count($this->log(), "connect\n"));
     }
 
+    public function testSessionGoesThroughTheSocksProxy(): void
+    {
+        $validator = $this->validator([]);
+        $proxyPort = $this->startSocksProxy();
+
+        $proxied = new class (['port' => $validator->getConfig('port'), 'timeout' => 3, 'proxy' => 'socks5://127.0.0.1:' . $proxyPort]) extends SMTPValidator {
+            protected function getMxRecords(string $domain): array
+            {
+                return ['localhost'];
+            }
+        };
+
+        $result = $proxied->validate('user@example.com');
+
+        $this->assertSame('success', $result['smtp_status_code']);
+        $this->assertTrue($result['smtp_valid']);
+        $this->assertSame("localhost\n", (string) file_get_contents($this->dir . '/proxy.log'));
+    }
+
+    public function testUnreachableProxyGivesNoVerdict(): void
+    {
+        $validator = $this->validator([], ['proxy' => 'socks5://127.0.0.1:1']);
+
+        $result = $validator->validate('user@example.com');
+
+        $this->assertNull($result['smtp_valid']);
+        $this->assertSame('connection_failure', $result['smtp_status_code']);
+        $this->assertSame('', $this->log());
+    }
+
+    /**
+     * Starts a SOCKS5 proxy that logs the host it is asked for and relays the session.
+     */
+    private function startSocksProxy(): int
+    {
+        file_put_contents($this->dir . '/proxy.php', <<<'PHP'
+<?php
+$server = stream_socket_server('tcp://127.0.0.1:0');
+file_put_contents(__DIR__ . '/proxy-port.tmp', substr(strrchr(stream_socket_get_name($server, false), ':'), 1));
+rename(__DIR__ . '/proxy-port.tmp', __DIR__ . '/proxy-port');
+while (true) {
+    $client = @stream_socket_accept($server, 60);
+    if ($client === false) {
+        continue;
+    }
+    $greeting = fread($client, 2);
+    fread($client, ord($greeting[1]));
+    fwrite($client, "\x05\x00");
+    $request = fread($client, 5);
+    $host = fread($client, ord($request[4]));
+    $port = unpack('n', fread($client, 2))[1];
+    file_put_contents(__DIR__ . '/proxy.log', $host . "\n", FILE_APPEND);
+    $target = @stream_socket_client("tcp://{$host}:{$port}");
+    if ($target === false) {
+        fwrite($client, "\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00");
+        fclose($client);
+        continue;
+    }
+    fwrite($client, "\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00");
+    while (true) {
+        $read = [$client, $target];
+        $write = $except = null;
+        if (stream_select($read, $write, $except, 10) < 1) {
+            break;
+        }
+        foreach ($read as $from) {
+            $data = fread($from, 8192);
+            if ($data === '' || $data === false) {
+                break 2;
+            }
+            fwrite($from === $client ? $target : $client, $data);
+        }
+    }
+    fclose($client);
+    fclose($target);
+}
+PHP);
+
+        $output = ['file', $this->dir . '/proxy-server.log', 'a'];
+        $proxy = proc_open([PHP_BINARY, $this->dir . '/proxy.php'], [1 => $output, 2 => $output], $pipes);
+        $this->assertIsResource($proxy);
+        $this->proxy = $proxy;
+
+        for ($i = 0; $i < 100 && !is_file($this->dir . '/proxy-port'); $i++) {
+            usleep(50000);
+        }
+
+        return (int) file_get_contents($this->dir . '/proxy-port');
+    }
+
     private function log(): string
     {
-        return (string) file_get_contents($this->dir . '/session.log');
+        return is_file($this->dir . '/session.log') ? (string) file_get_contents($this->dir . '/session.log') : '';
     }
 
     /**
