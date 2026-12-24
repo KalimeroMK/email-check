@@ -21,7 +21,7 @@
 - `smtp_greylist_retries` and `smtp_greylist_retry_delay`, and the status code `greylisted`.
 - Status code `ip_blocked` for a mail server that refuses the IP address of the machine. A provider that refused is not contacted again by the same validator instance.
 - Catch-all detection (`catch_all`, `smtp_check_catch_all`).
-- `smtp_helo_host` and `smtp_from_email`.
+- `smtp_helo_host`. Without `smtp_from_email` the check uses the null sender `<>`; the default was `test@example.com`.
 - Mailbox verification with UseBouncer (`check_usebouncer`).
 - Experimental remote verifiers: DNSChecker, Proofy and Hunter.
 - `src/Scripts/compare-with-reference.php` and `tests/BouncerReferenceTest.php` compare the checks with saved UseBouncer responses.
