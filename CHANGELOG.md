@@ -1,5 +1,42 @@
 # Changelog
 
+## [3.0.0] - 2026-12-24
+
+### Breaking changes
+
+- Removed `EmailValidator::getDataSource()`, `useDatabase()`, `useJsonFile()`, `getJsonFilePath()` and `getDatabaseConfig()`.
+- Removed the classes `ConfigManager`, `DataManager`, `QueryManager` and `ExistingDatabaseManager`, and the scripts `analyze_server.php`, `quick_validate.php`, `simple_extract.php`, `validate_json_file.php` and `update-lists.php`. None of them could run.
+- Removed config options that nothing read: `dns_servers`, `timeout`, `use_strict_rfc`, `smtp_from_name`, and the `.env` keys `DATA_SOURCE`, `JSON_FILE_PATH`, `DB_*`, `VALIDATION_METHOD`, `DEBUG`, `VERBOSE`, `TIMEOUT`.
+- `smtp_valid` is `null` when the mail server gives no answer about the mailbox. It was `false`.
+- A full mailbox (`mailbox_full`) no longer makes `is_valid` `false`.
+- A domain with only an A record is valid.
+- The SMTP check is skipped for a domain that has no MX or A record.
+- All source files declare `strict_types=1`.
+
+### Added
+
+- `status` (`deliverable`, `risky`, `undeliverable`, `unknown`) and `reason` in the result of `validate()`.
+- `role_account`, `free_provider`, `did_you_mean` and `retry_after` in the result.
+- `smtp_proxy`: send the SMTP check through a SOCKS5 proxy, so the package can stay on a machine whose IP address mail servers refuse. The README has a setup guide.
+- `smtp_greylist_retries` and `smtp_greylist_retry_delay`, and the status code `greylisted`.
+- Status code `ip_blocked` for a mail server that refuses the IP address of the machine. A provider that refused is not contacted again by the same validator instance.
+- Catch-all detection (`catch_all`, `smtp_check_catch_all`).
+- `smtp_helo_host` and `smtp_from_email`.
+- Mailbox verification with UseBouncer (`check_usebouncer`).
+- Experimental remote verifiers: DNSChecker, Proofy and Hunter.
+- `src/Scripts/compare-with-reference.php` and `tests/BouncerReferenceTest.php` compare the checks with saved UseBouncer responses.
+
+### Fixed
+
+- A failed DNS lookup is reported as `unknown` / `dns_error`, not as a domain without records, and is not cached.
+- A catch-all check that gets no answer within the timeout gives `unknown`. It gave `success`.
+- More "no such mailbox" replies are recognised, such as `550 5.5.0 Requested action not taken: mailbox unavailable` and `550 Unrouteable address`.
+- The SMTP check sends `EHLO` and falls back to `HELO`.
+- An address with surrounding whitespace, an internationalized domain or a punycode top-level domain is no longer rejected as an invalid format.
+- The SMTP read loop stops when the server closes the connection.
+- A provider error (HTTP 403, 429) no longer marks an address as invalid.
+- Inline comments in `.env` values are stripped.
+
 ## [2.1.0] - 2025-01-08
 
 ### 🚀 Major Performance Improvements
